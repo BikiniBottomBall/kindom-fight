@@ -11,6 +11,32 @@
 
 using namespace kingdom_fight::rts;
 
+TEST(PrototypeSnapshotHidesEnemySquadsAndSharesAllyScouting) {
+    Sim sim;
+    MatchConfig config;
+    config.prototype = true;
+    CHECK(sim.start({}, config));
+    const Point base = sim.base_position(3);
+    CHECK(sim.play_card(3, 0, base.x, base.y) == PlayResult::Ok);
+    auto count_visible_units = [&](int viewer) {
+        const std::string snapshot = wire::encode_snapshot(sim, viewer);
+        wire::Reader reader(snapshot);
+        (void)reader.u32();
+        for (int i = 0; i < 6; ++i) (void)reader.u16();
+        const int cards = reader.u8();
+        CHECK_EQ(cards, static_cast<int>(kPrototypeCards.size()));
+        for (int i = 0; i < cards + kPlayers; ++i) (void)reader.u16();
+        CHECK_EQ(reader.u8(), 0);
+        return reader.u16();
+    };
+    CHECK_EQ(count_visible_units(0), 0);
+    CHECK_EQ(count_visible_units(3), 1);
+    while (sim.tick() < sim.opening_ticks()) sim.advance();
+    CHECK(sim.offer_prototype_truce(0, 3) == PlayResult::Ok);
+    CHECK_EQ(count_visible_units(0), 1);
+    CHECK_EQ(count_visible_units(1), 0);
+}
+
 namespace {
 
 std::array<std::vector<int>, kPlayers> make_decks() {
@@ -224,36 +250,36 @@ TEST(SnapshotRoundTripsThroughReader) {
     const std::uint16_t unit_count = reader.u16();
     CHECK_EQ(static_cast<int>(unit_count), static_cast<int>(expected_units));
     for (int i = 0; i < unit_count; ++i) {
-        reader.u16();
+        (void)reader.u16();  // id
         const std::uint8_t owner = reader.u8();
         const std::uint8_t type = reader.u8();
-        reader.i16();
-        reader.i16();
-        reader.u16();
-        reader.u16();
-        reader.u8();
+        (void)reader.i16();  // x
+        (void)reader.i16();  // y
+        (void)reader.u16();  // hp
+        (void)reader.u16();  // max_hp
+        (void)reader.u8();   // flags
         CHECK(owner < kPlayers);
         CHECK(type < static_cast<std::uint8_t>(kUnitTypeCount));
     }
 
     const std::uint8_t building_count = reader.u8();
     for (int i = 0; i < building_count; ++i) {
-        reader.u8();  // owner
+        (void)reader.u8();  // owner
         const std::uint8_t type = reader.u8();
-        reader.i16();
-        reader.i16();
-        reader.u16();
-        reader.u16();
+        (void)reader.i16();  // x
+        (void)reader.i16();  // y
+        (void)reader.u16();  // hp
+        (void)reader.u16();  // max_hp
         const std::uint8_t progress = reader.u8();
         const std::uint8_t train_unit = reader.u8();   // 兵营训练兵种（255 = 默认）
-        reader.i16();  // rally_x
-        reader.i16();  // rally_y
+        (void)reader.i16();  // rally_x
+        (void)reader.i16();  // rally_y
         CHECK(progress <= 100);
         CHECK(type < static_cast<std::uint8_t>(BuildingType::Count));
         CHECK(train_unit == 255 || train_unit < kUnitTypeCount);
     }
 
-    reader.u8();  // effects
+    (void)reader.u8();  // effects
     CHECK_EQ(static_cast<int>(reader.u8()), static_cast<int>(MatchPhase::Playing));
     CHECK(reader.u16() <= sim.match_ticks() / kTickHz);
     CHECK_EQ(static_cast<int>(reader.u8()), sim.alive_count());
@@ -263,7 +289,7 @@ TEST(SnapshotRoundTripsThroughReader) {
     CHECK(reader.u8() <= 100);  // day_phase 百分比
     CHECK(reader.u8() <= 3);    // 0 锁定 / 1 可用 / 2 领地不足 / 3 冷却
     CHECK(reader.u8() <= 2);    // 随机事件：0 无 / 1 空投 / 2 爆发
-    reader.u16();               // 事件剩余秒数
+    (void)reader.u16();         // 事件剩余秒数
 
     // 资源点：位置 + 归属 + 占点进度
     const std::uint8_t node_count = reader.u8();
@@ -274,11 +300,11 @@ TEST(SnapshotRoundTripsThroughReader) {
         const std::int16_t y = reader.i16();
         const std::uint8_t owner_plus = reader.u8();
         const std::uint8_t progress = reader.u8();
-        reader.u8();  // capturer
-        reader.u8();  // flags（激活 / 爆发）
+        (void)reader.u8();  // capturer
+        (void)reader.u8();  // flags（激活 / 爆发）
         const std::uint16_t radius = reader.u16();   // 片区半径
         const std::uint16_t core_hp = reader.u16();  // 城镇核心
-        reader.u16();  // core_max
+        (void)reader.u16();  // core_max
         CHECK(kind < static_cast<std::uint8_t>(NodeKind::Count));
         CHECK(radius >= 100 && radius <= 400);
         if (kind == static_cast<std::uint8_t>(NodeKind::Town)) {

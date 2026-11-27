@@ -55,6 +55,7 @@ public:
     void clear_area(const Point& center, int radius_tiles);
     // 把一格森林/岩石变成平地（水和界外不动）
     void clear_obstacle(int col, int row);
+    void set_cell(int col, int row, Tile tile);
     // 找半径内最近的一格障碍清掉，成功返回 true
     bool clear_obstacle_near(int x, int y, int radius_px);
 

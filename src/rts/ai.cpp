@@ -47,6 +47,151 @@ constexpr std::array<Point, 12> kRingDirs{{
     {-1000, 0},  {-866, -500}, {-500, -866}, {0, -1000},  {500, -866},  {866, -500},
 }};
 
+void play_prototype_turn(Sim& sim, int player) {
+    const auto& self = sim.player(player);
+    const Point base = sim.base_position(player);
+    const Point site = sim.prototype_tower_site(player);
+    if (sim.tick() >= self.build_ready_tick) {
+        const bool has_frontline = std::any_of(self.towers.begin(), self.towers.end(), [](const Tower& tower) {
+            return tower.kind == TowerKind::Frontline && tower.hp > 0;
+        });
+        if ((player % 2 == 0 || !self.buildings.empty()) && !has_frontline) {
+            if (sim.build_tower(player, site.x, site.y) == PlayResult::Ok) return;
+        }
+        if (!std::any_of(self.buildings.begin(), self.buildings.end(), [](const Building& building) {
+            return building.type == BuildingType::Barracks && building.hp > 0;
+        })) {
+            for (const Point dir : kRingDirs) {
+                if (sim.build_prototype_barracks(player, base.x + dir.x / 5,
+                                                 base.y + dir.y / 5) == PlayResult::Ok) return;
+            }
+        }
+        if (!sim.prototype_building_online(player, BuildingType::Lab)) {
+            for (const Point dir : kRingDirs) {
+                if (sim.build_prototype_support(player, PrototypeBuild::Tactics, base.x + dir.x / 5,
+                                                base.y + dir.y / 5) == PlayResult::Ok) return;
+            }
+        }
+        if (sim.tick() >= 36 * kTickHz) {
+            const auto defense = player % 2 == 0 ? PrototypeBuild::Arrow : PrototypeBuild::Frost;
+            for (const Point dir : kRingDirs) {
+                if (sim.build_prototype_support(player, defense, base.x + dir.x / 5,
+                                                base.y + dir.y / 5) == PlayResult::Ok) return;
+            }
+        }
+    }
+    if (self.prototype_talent == 0 && sim.prototype_tower_online(player)) {
+        sim.upgrade(player, player % 2);
+    }
+    for (int slot = 0; slot < 2; ++slot) {
+        if (sim.prototype_squad(player, slot)) continue;
+        if (sim.play_card(player, slot, base.x, base.y) == PlayResult::Ok) {
+            sim.order_prototype_squad(player, slot, SquadOrder::Attack, kCenter.x, kCenter.y);
+        }
+    }
+    if (sim.tick() < sim.opening_ticks()) return;
+
+    const Unit* front = sim.prototype_squad(player, 0);
+    if (front && !sim.prototype_squad(player, kPrototypeHeroSlot)) {
+        const int x = front->x;
+        const int y = front->y;
+        const int target_x = front->order_x;
+        const int target_y = front->order_y;
+        if (sim.enemy_units_within(player, x, y, 380) > 0 &&
+            sim.play_card(player, kPrototypeHeroSlot, x, y) == PlayResult::Ok) {
+            sim.order_prototype_squad(player, kPrototypeHeroSlot, SquadOrder::Attack, target_x, target_y);
+            return;
+        }
+    }
+    const bool has_tactics = sim.prototype_building_online(player, BuildingType::Lab);
+    if (front && has_tactics && sim.prototype_capacity(player) >= 2) {
+        for (const auto& wall : sim.prototype_walls()) {
+            const int dx = wall.center.x - front->x;
+            const int dy = wall.center.y - front->y;
+            if (!sim.hostile(player, wall.owner) || dx * dx + dy * dy > 340 * 340) continue;
+            if (sim.prototype_resource(player) < 2 ||
+                sim.play_card(player, kPrototypeStormSlot, wall.center.x, wall.center.y) == PlayResult::Ok) return;
+        }
+    }
+
+    if (sim.nodes().front().owner == player && !sim.nodes().front().contested &&
+        sim.prototype_squad(player, 1)) {
+        const Unit* spear = sim.prototype_squad(player, 0);
+        if (spear) {
+            int target_player = -1;
+            int nearest = kFieldW * kFieldW + kFieldH * kFieldH;
+            for (int opponent = 0; opponent < kPlayers; ++opponent) {
+                if (!sim.hostile(player, opponent) || sim.eliminated(opponent)) continue;
+                const Point target = sim.base_position(opponent);
+                const int dx = target.x - spear->x;
+                const int dy = target.y - spear->y;
+                const int distance = dx * dx + dy * dy;
+                if (distance < nearest) {
+                    nearest = distance;
+                    target_player = opponent;
+                }
+            }
+            if (target_player >= 0) {
+                const Point target = sim.base_exposed(target_player) ? sim.base_position(target_player)
+                    : sim.prototype_tower_site(target_player);
+                if (spear->order_x != target.x || spear->order_y != target.y) {
+                    sim.order_prototype_squad(player, 0, SquadOrder::Attack, target.x, target.y);
+                }
+            }
+        }
+    }
+    const bool own_wall = std::any_of(sim.prototype_walls().begin(), sim.prototype_walls().end(),
+        [player](const Barricade& wall) { return wall.owner == player; });
+    const bool hold_point = sim.nodes().front().owner == player;
+    if (hold_point && has_tactics && !own_wall && sim.prototype_capacity(player) >= 2) {
+        if (sim.prototype_resource(player) < 2) return;
+        for (int opponent = 0; opponent < kPlayers; ++opponent) {
+            if (!sim.hostile(player, opponent) || sim.eliminated(opponent)) continue;
+            const Point enemy_base = sim.base_position(opponent);
+            const int dx = enemy_base.x - kCenter.x;
+            const int dy = enemy_base.y - kCenter.y;
+            const int distance = std::max(1, isqrt(dx * dx + dy * dy));
+            for (const int offset : {220, 270, 170}) {
+                const Point approach{kCenter.x + dx * offset / distance, kCenter.y + dy * offset / distance};
+                if (sim.play_card(player, kPrototypeWallSlot, approach.x, approach.y) == PlayResult::Ok) return;
+            }
+        }
+    }
+    for (int opponent = 0; opponent < kPlayers; ++opponent) {
+        if (!sim.hostile(player, opponent) || sim.eliminated(opponent)) continue;
+        for (const Unit& enemy : sim.player(opponent).units) {
+            const int dx = enemy.x - base.x;
+            const int dy = enemy.y - base.y;
+            const bool near_base = dx * dx + dy * dy <= kDefendRadius * kDefendRadius;
+            const bool near_squad = std::any_of(self.units.begin(), self.units.end(), [&](const Unit& unit) {
+                const int sx = enemy.x - unit.x;
+                const int sy = enemy.y - unit.y;
+                return sx * sx + sy * sy <= 420 * 420;
+            });
+            if (!near_base && !near_squad) continue;
+            const bool plan_wall = (near_base || hold_point) && !own_wall &&
+                sim.prototype_capacity(player) >= 2 && has_tactics;
+            const bool plan_frost = near_squad && sim.prototype_capacity(player) >= 2 &&
+                sim.enemy_units_within(player, enemy.x, enemy.y, 180) >= 2;
+            if ((plan_wall || plan_frost) && sim.prototype_resource(player) < 2) return;
+            if (plan_wall) {
+                const Point anchor = near_base ? base : kCenter;
+                const int toward_x = anchor.x - enemy.x;
+                const int toward_y = anchor.y - enemy.y;
+                const int distance = isqrt(toward_x * toward_x + toward_y * toward_y);
+                if (distance >= 120) {
+                    const int ahead = std::min(155, distance / 2);
+                    const Point wall{enemy.x + toward_x * ahead / distance, enemy.y + toward_y * ahead / distance};
+                    if (sim.play_card(player, kPrototypeWallSlot, wall.x, wall.y) == PlayResult::Ok) return;
+                }
+            }
+            if (plan_frost &&
+                sim.play_card(player, 3, enemy.x, enemy.y) == PlayResult::Ok) return;
+            if (sim.play_card(player, 2, enemy.x, enemy.y) == PlayResult::Ok) return;
+        }
+    }
+}
+
 }  // namespace
 
 void AiBrain::reset(int player, std::uint32_t seed) {
@@ -76,6 +221,10 @@ void AiBrain::update(Sim& sim) {
     }
     next_think_tick_ = sim.tick() + think;
 
+    if (sim.config().prototype) {
+        play_prototype_turn(sim, player_);
+        return;
+    }
     const int me = player_;
     const Point base = sim.base_position(me);
     const PlayerState& self = sim.player(me);

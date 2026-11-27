@@ -21,6 +21,7 @@ param(
     [string]$AiLevel = "normal",
     [string]$Godot = "D:\steam\steamapps\common\Godot Engine\godot.windows.opt.tools.64.exe",
     [switch]$Fast,
+    [switch]$Prototype,
     [switch]$Wsl
 )
 
@@ -41,19 +42,31 @@ if (-not (Test-Path $Godot)) {
 # ---- 1) server: build if missing, then start it ---------------------------
 $serverArgs = @("--port", "$Port", "--ai-level", $AiLevel)
 if ($Fast) { $serverArgs += "--fast" }
+if ($Prototype) { $serverArgs += "--prototype" }
 
 if ($Wsl) {
     # Legacy path: build + run inside WSL (uses the real epoll backend).
     $wslPath = "/mnt/" + $root.Substring(0, 1).ToLower() + $root.Substring(2).Replace('\', '/')
+    $wslFlags = $serverArgs | Select-Object -Skip 4
+    $wslCommand = "cd '$wslPath' && ./tools/serve_wsl.sh $Port $AiLevel $wslFlags"
     Write-Host "[demo] server in WSL: $wslPath" -ForegroundColor DarkGray
     $server = Start-Process -FilePath "wsl" `
-        -ArgumentList @("bash", "-lc", "cd '$wslPath' && ./tools/serve_wsl.sh $Port $AiLevel") `
+        -ArgumentList @("bash", "-lc", ('"{0}"' -f $wslCommand)) `
         -PassThru -NoNewWindow
 } else {
-    if (-not (Test-Path $serverExe)) {
-        Write-Host "[demo] server binary missing -- building (first time takes ~1-2 min)..." -ForegroundColor Cyan
+    $serverBinary = Get-Item -LiteralPath $serverExe -ErrorAction SilentlyContinue
+    $serverSources = Get-ChildItem -LiteralPath (Join-Path $root 'src') -Recurse -File -Include '*.cpp', '*.h'
+    $serverSources += Get-Item -LiteralPath (Join-Path $root 'tools\rts_server.cpp')
+    if (-not $serverBinary -or ($serverSources | Where-Object LastWriteTime -gt $serverBinary.LastWriteTime)) {
+        Write-Host "[demo] building an up-to-date server..." -ForegroundColor Cyan
+        # Keep GCC temporary files out of Windows user paths with non-ASCII characters.
+        $env:TMP = (New-Item -ItemType Directory -Force -Path (Join-Path $root 'build\tmp')).FullName
+        $env:TEMP = $env:TMP
+        $env:TMPDIR = $env:TMP
         & powershell -NoProfile -ExecutionPolicy Bypass -File $buildScript build
-        if (-not (Test-Path $serverExe)) { Fail "[demo] build did not produce $serverExe" }
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $serverExe)) {
+            Fail "[demo] build did not produce $serverExe"
+        }
     }
     Write-Host "[demo] server: $serverExe $($serverArgs -join ' ')" -ForegroundColor DarkGray
     $server = Start-Process -FilePath $serverExe -ArgumentList $serverArgs -PassThru -NoNewWindow
@@ -83,7 +96,14 @@ Write-Host "[demo] server up on 127.0.0.1:$Port (ai=$AiLevel)" -ForegroundColor 
 # ---- 3) client -----------------------------------------------------------
 try {
     Write-Host "[demo] launching Godot client..." -ForegroundColor Cyan
-    & $Godot --path (Join-Path $root 'client\godot') -- "--port=$Port"
+    $godotProject = Join-Path $root 'client\godot'
+    $godotArgs = @('--path', ('"{0}"' -f $godotProject), '--', "--port=$Port")
+    # The GUI executable can return control to PowerShell before its window closes.
+    $client = Start-Process -FilePath $Godot -ArgumentList $godotArgs -WindowStyle Normal -PassThru
+    $client.WaitForExit()
+    if ($client.ExitCode -ne 0) {
+        Fail "[demo] Godot exited with code $($client.ExitCode)."
+    }
 } finally {
     # Godot closed -> take the server down with it, so the next run is not blocked by a busy port
     if (-not $server.HasExited) {

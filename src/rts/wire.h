@@ -47,6 +47,15 @@ enum class Msg : std::uint16_t {
     S2C_UnitTable = 129,      // 兵种表：名称/训练时间/成本
     C2S_SetPause = 130,      // u8 paused (0 = 继续, 1 = 暂停)
     S2C_PauseState = 131,    // u8 paused
+    C2S_PrototypeStart = 132, // u8 alliance
+    C2S_BuildBarracks = 133,  // i16 x, i16 y
+    S2C_BuildBarracksAck = 134, // u8 result
+    C2S_SquadOrder = 135,    // u8 slot, u8 order, i16 x, i16 y
+    S2C_SquadOrderAck = 136, // u8 result
+    C2S_PrototypeBuild = 137,  // u8 类型, i16 x, i16 y
+    S2C_PrototypeBuildAck = 138,
+    C2S_PrototypeTruce = 139,  // u8 玩家
+    S2C_PrototypeTruceAck = 140,
 };
 
 // ---- 基础读写 ------------------------------------------------------------
@@ -95,8 +104,8 @@ private:
 // ---- 下行（服务端 → 客户端） ---------------------------------------------
 
 [[nodiscard]] std::string encode_welcome(int player, int ai_players, int human_players,
-                                        const std::string& build_stamp);
-[[nodiscard]] std::string encode_card_pool();
+                                        const std::string& build_stamp, bool prototype = false);
+[[nodiscard]] std::string encode_card_pool(bool prototype = false);
 // 地形 + 四家基地坐标：开局前发一次，客户端不自己生成地图
 [[nodiscard]] std::string encode_map(const Sim& sim);
 [[nodiscard]] std::string encode_match_start(const Sim& sim, int player);

@@ -94,7 +94,7 @@ std::vector<std::uint8_t> Reader::raw(std::size_t length) {
 // ---- 下行 ----------------------------------------------------------------
 
 std::string encode_welcome(int player, int ai_players, int human_players,
-                           const std::string& build_stamp) {
+                           const std::string& build_stamp, bool prototype) {
     Writer writer;
     writer.u8(static_cast<std::uint8_t>(player));
     writer.u8(static_cast<std::uint8_t>(ai_players));
@@ -104,21 +104,23 @@ std::string encode_welcome(int player, int ai_players, int human_players,
     writer.u8(static_cast<std::uint8_t>(kHandSize));
     writer.u8(static_cast<std::uint8_t>(kCardCount));
     writer.text(build_stamp);  // 编译时间戳：一眼看出跑的是不是最新构建
+    if (prototype) writer.u8(1);
     return writer.take();
 }
 
-std::string encode_card_pool() {
+std::string encode_card_pool(bool prototype) {
     Writer writer;
-    writer.u16(static_cast<std::uint16_t>(kCardCount));
-    for (int id = 0; id < kCardCount; ++id) {
-        const CardDef& def = card_def(id);
+    const int count = prototype ? kPrototypeCardCount : kCardCount;
+    writer.u16(static_cast<std::uint16_t>(count));
+    for (int id = 0; id < count; ++id) {
+        const CardDef& def = prototype ? prototype_card_def(id) : card_def(id);
         writer.u16(static_cast<std::uint16_t>(def.id));
         writer.u8(static_cast<std::uint8_t>(def.alliance));  // 这张卡属于哪个阵营的池子
         writer.u8(static_cast<std::uint8_t>(def.kind));
         // 四项资源价格：人力 / 物资 / 能源 / 科技
         writer.u16(static_cast<std::uint16_t>(def.cost_manpower));
         writer.u16(static_cast<std::uint16_t>(def.cost_materiel));
-        writer.u16(static_cast<std::uint16_t>(def.cost_energy));
+        writer.u16(static_cast<std::uint16_t>(prototype ? prototype_card_cost(id) : def.cost_energy));
         writer.u16(static_cast<std::uint16_t>(def.cost_tech));
         // 范围技能的作用半径（0 = 不是范围技能）：客户端画格子预览要用
         writer.u16(static_cast<std::uint16_t>(def.radius));
@@ -177,22 +179,30 @@ std::string encode_snapshot(const Sim& sim, int viewer) {
     writer.u16(clamp_u16(mine.tech));
     writer.u16(clamp_u16(mine.territory));
 
-    writer.u8(static_cast<std::uint8_t>(kHandSize));
-    for (int slot = 0; slot < kHandSize; ++slot) {
-        writer.u16(static_cast<std::uint16_t>(std::max(0, me.hand(slot))));
+    const int hand_size = sim.config().prototype ? static_cast<int>(kPrototypeCards.size()) : kHandSize;
+    writer.u8(static_cast<std::uint8_t>(hand_size));
+    for (int slot = 0; slot < hand_size; ++slot) {
+        const int id = sim.config().prototype ? sim.prototype_card_id(viewer, slot) : me.hand(slot);
+        writer.u16(static_cast<std::uint16_t>(std::max(0, id)));
     }
 
     for (int p = 0; p < kPlayers; ++p) {
         writer.u16(clamp_u16(sim.base_hp(p)));
     }
 
+    const auto seen = [&](int owner, int x, int y) {
+        return owner == viewer || sim.prototype_visible(viewer, x, y);
+    };
+    const auto object_seen = [&](const auto& object) { return seen(object.owner, object.x, object.y); };
     int tower_total = 0;
     for (int p = 0; p < kPlayers; ++p) {
-        tower_total += static_cast<int>(sim.player(p).towers.size());
+        const auto& towers = sim.player(p).towers;
+        tower_total += static_cast<int>(std::count_if(towers.begin(), towers.end(), object_seen));
     }
     writer.u8(static_cast<std::uint8_t>(std::min(tower_total, 255)));
     for (int p = 0; p < kPlayers; ++p) {
         for (const Tower& tower : sim.player(p).towers) {
+            if (!object_seen(tower)) continue;
             writer.u8(static_cast<std::uint8_t>(p));
             writer.u16(static_cast<std::uint16_t>(std::clamp(tower.id, 0, 65535)));
             writer.u8(static_cast<std::uint8_t>(tower.complete() ? 100
@@ -205,10 +215,14 @@ std::string encode_snapshot(const Sim& sim, int viewer) {
     }
 
     std::size_t unit_count = 0;
-    for (int p = 0; p < kPlayers; ++p) unit_count += sim.player(p).units.size();
+    for (int p = 0; p < kPlayers; ++p) {
+        const auto& units = sim.player(p).units;
+        unit_count += static_cast<std::size_t>(std::count_if(units.begin(), units.end(), object_seen));
+    }
     writer.u16(static_cast<std::uint16_t>(std::min<std::size_t>(unit_count, 0xFFFF)));
     for (int p = 0; p < kPlayers; ++p) {
         for (const Unit& unit : sim.player(p).units) {
+            if (!object_seen(unit)) continue;
             writer.u16(static_cast<std::uint16_t>(unit.id & 0xFFFF));
             writer.u8(static_cast<std::uint8_t>(unit.owner));
             writer.u8(static_cast<std::uint8_t>(unit.type));
@@ -219,16 +233,21 @@ std::string encode_snapshot(const Sim& sim, int viewer) {
             std::uint8_t flags = 0;
             if (unit.slow_ticks > 0) flags |= 1u;
             if (unit.buff_ticks > 0) flags |= 2u;
+            if (unit.rooted_ticks > 0) flags |= 4u;
             writer.u8(flags);
         }
     }
 
     std::size_t building_total = 0;
-    for (int p = 0; p < kPlayers; ++p) building_total += sim.player(p).buildings.size();
+    for (int p = 0; p < kPlayers; ++p) {
+        const auto& buildings = sim.player(p).buildings;
+        building_total += static_cast<std::size_t>(std::count_if(buildings.begin(), buildings.end(), object_seen));
+    }
     writer.u8(static_cast<std::uint8_t>(std::min<std::size_t>(building_total, 255)));
     for (int p = 0; p < kPlayers; ++p) {
         const PlayerState& player = sim.player(p);
         for (const Building& building : player.buildings) {
+            if (!object_seen(building)) continue;
             writer.u8(static_cast<std::uint8_t>(p));
             writer.u8(static_cast<std::uint8_t>(building.type));
             writer.i16(static_cast<std::int16_t>(building.x));
@@ -249,8 +268,10 @@ std::string encode_snapshot(const Sim& sim, int viewer) {
         }
     }
 
-    writer.u8(static_cast<std::uint8_t>(std::min<std::size_t>(sim.effects().size(), 255)));
+    const auto effect_count = std::count_if(sim.effects().begin(), sim.effects().end(), object_seen);
+    writer.u8(static_cast<std::uint8_t>(std::min<decltype(effect_count)>(effect_count, 255)));
     for (const Effect& effect : sim.effects()) {
+        if (!object_seen(effect)) continue;
         writer.u8(effect.kind);
         writer.u8(effect.owner);
         writer.i16(static_cast<std::int16_t>(effect.x));
@@ -281,9 +302,10 @@ std::string encode_snapshot(const Sim& sim, int viewer) {
         writer.u8(static_cast<std::uint8_t>(node.owner + 1));  // 0 = 中立
         writer.u8(static_cast<std::uint8_t>(std::clamp(node.progress, 0, 100)));
         writer.u8(static_cast<std::uint8_t>(node.capturer + 1));
-        // bit0 = 已激活（高资源片区 5 分钟后才亮），bit1 = 矿脉爆发中
+        // bit0 = 已激活，bit1 = 矿脉爆发中，bit2 = 中立据点争夺中
         const std::uint8_t flags = static_cast<std::uint8_t>((node.active ? 1 : 0) |
-                                                             (node.surge_ticks > 0 ? 2 : 0));
+                                                             (node.surge_ticks > 0 ? 2 : 0) |
+                                                             (node.contested ? 4 : 0));
         writer.u8(flags);
         // 片区半径 + 城镇核心血量（客户端画范围圈和守军血条）
         writer.u16(static_cast<std::uint16_t>(node.radius));
@@ -302,6 +324,72 @@ std::string encode_snapshot(const Sim& sim, int viewer) {
     writer.u8(static_cast<std::uint8_t>(std::clamp(sim.building_cap(viewer), 0, 255)));
     // 塔的数量上限（工具栏/提示要用）
     writer.u8(static_cast<std::uint8_t>(std::clamp(sim.tower_cap(viewer), 0, 255)));
+    if (sim.config().prototype) {
+        const Point site = sim.prototype_tower_site(viewer);
+        const auto seconds_until = [&](int target_tick) {
+            return static_cast<std::uint8_t>(
+                (std::max(0, target_tick - sim.tick()) + kTickHz - 1) / kTickHz);
+        };
+        writer.i16(static_cast<std::int16_t>(site.x));
+        writer.i16(static_cast<std::int16_t>(site.y));
+        writer.u8(static_cast<std::uint8_t>(sim.prototype_capacity(viewer)));
+        writer.u8(static_cast<std::uint8_t>(me.prototype_talent));
+        writer.u8(seconds_until(sim.opening_ticks()));
+        writer.u8(seconds_until(me.build_ready_tick));
+        writer.u8(static_cast<std::uint8_t>(sim.prototype_resource(viewer)));
+        std::array<const Unit*, kPlayers * 3> squads{};
+        std::size_t count = 0;
+        for (int p = 0; p < kPlayers; ++p) {
+            for (int slot : {0, 1, kPrototypeHeroSlot}) {
+                const Unit* squad = sim.prototype_squad(p, slot);
+                if (squad && object_seen(*squad)) squads[count++] = squad;
+            }
+        }
+        writer.u8(static_cast<std::uint8_t>(count));
+        for (std::size_t i = 0; i < count; ++i) {
+            const Unit& squad = *squads[i];
+            writer.u16(static_cast<std::uint16_t>(squad.id));
+            writer.u8(static_cast<std::uint8_t>(squad.owner));
+            writer.u8(static_cast<std::uint8_t>(squad.squad_slot));
+            writer.u8(static_cast<std::uint8_t>(squad.squad_order));
+            writer.u8(static_cast<std::uint8_t>(squad.squad_members));
+            const bool friendly = !sim.hostile(viewer, squad.owner);
+            writer.i16(static_cast<std::int16_t>(friendly ? squad.order_x : -1));
+            writer.i16(static_cast<std::int16_t>(friendly ? squad.order_y : -1));
+        }
+        writer.u8(static_cast<std::uint8_t>(tower_total));
+        for (int p = 0; p < kPlayers; ++p) {
+            for (const Tower& tower : sim.player(p).towers) {
+                if (!object_seen(tower)) continue;
+                writer.u16(static_cast<std::uint16_t>(tower.id));
+                writer.u8(static_cast<std::uint8_t>(tower.kind));
+                writer.u8(seconds_until(tower.disabled_ticks + sim.tick()));
+            }
+        }
+        const auto& walls = sim.prototype_walls();
+        writer.u8(static_cast<std::uint8_t>(std::count_if(walls.begin(), walls.end(), [&](const Barricade& wall) {
+            return seen(wall.owner, wall.center.x, wall.center.y);
+        })));
+        for (const Barricade& wall : walls) {
+            if (!seen(wall.owner, wall.center.x, wall.center.y)) continue;
+            writer.i16(static_cast<std::int16_t>(wall.center.x));
+            writer.i16(static_cast<std::int16_t>(wall.center.y));
+            writer.u8(static_cast<std::uint8_t>(wall.owner));
+            writer.u8(wall.vertical ? 1 : 0);
+            writer.u8(seconds_until(wall.until));
+        }
+        writer.u8(seconds_until(sim.tick() + sim.prototype_weather_left()));
+        writer.u8(static_cast<std::uint8_t>(sim.prototype_regen_ticks(viewer) / kTickHz));
+        for (int p = 0; p < kPlayers; ++p) {
+            writer.u8(static_cast<std::uint8_t>(sim.prototype_ally(p) + 1));
+            writer.u8(seconds_until(sim.tick() + sim.prototype_truce_left(p)));
+        }
+        for (int y = kPrototypeVisionCell / 2; y < kFieldH; y += kPrototypeVisionCell) {
+            for (int x = kPrototypeVisionCell / 2; x < kFieldW; x += kPrototypeVisionCell) {
+                writer.u8(sim.prototype_visible(viewer, x, y) ? 1 : 0);
+            }
+        }
+    }
     return writer.take();
 }
 

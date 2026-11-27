@@ -212,13 +212,17 @@ const char* to_string(PlayResult result) {
         case PlayResult::UnknownCard:       return "unknown_card";
         case PlayResult::Locked:            return "locked";
         case PlayResult::Cooldown:          return "cooldown";
+        case PlayResult::SquadDeployed:    return "squad_deployed";
+        case PlayResult::SquadUnavailable: return "squad_unavailable";
+        case PlayResult::NoVision:         return "no_vision";
+        case PlayResult::TruceUnavailable: return "truce_unavailable";
     }
     return "unknown";
 }
 
 bool Sim::start(const std::array<std::vector<int>, kPlayers>& decks, const MatchConfig& config,
                 const std::array<Alliance, kPlayers>& factions) {
-    for (int p = 0; p < kPlayers; ++p) {
+    for (int p = 0; p < kPlayers && !config.prototype; ++p) {
         const auto& deck = decks[static_cast<std::size_t>(p)];
         if (static_cast<int>(deck.size()) != kDeckSize) return false;
         std::array<int, kCardCount> copies{};
@@ -238,13 +242,27 @@ bool Sim::start(const std::array<std::vector<int>, kPlayers>& decks, const Match
 
     // 地图：种子生成 → 先铺片区（城市/高资源/普通）→ 再随机挑 4 个降落点（避开片区）
     terrain_ = Terrain(config_.terrain_variant, config_.spawn_seed);
-    place_nodes(config_.spawn_seed, terrain_, nodes_);
+    if (config_.prototype) {
+        ResourceNode outpost;
+        outpost.kind = NodeKind::Outpost;
+        outpost.x = kCenter.x;
+        outpost.y = kCenter.y;
+        outpost.radius = kPrototypeOutpostRadius;
+        nodes_.assign(1, outpost);
+    } else {
+        place_nodes(config_.spawn_seed, terrain_, nodes_);
+    }
     std::vector<Terrain::SpawnAvoid> avoid_zones;
     avoid_zones.reserve(nodes_.size());
     for (const auto& node : nodes_) {
         avoid_zones.push_back(Terrain::SpawnAvoid{node.x, node.y, node.radius});
     }
-    if (!Terrain::pick_spawns(config_.spawn_seed, terrain_, avoid_zones, base_pos_.data())) {
+    if (config_.prototype) {
+        constexpr int dx = 1000;
+        constexpr int dy = 700;
+        base_pos_ = {Point{kCenter.x - dx, kCenter.y - dy}, Point{kCenter.x + dx, kCenter.y - dy},
+                     Point{kCenter.x - dx, kCenter.y + dy}, Point{kCenter.x + dx, kCenter.y + dy}};
+    } else if (!Terrain::pick_spawns(config_.spawn_seed, terrain_, avoid_zones, base_pos_.data())) {
         // 兜底：随机挑点失败就退回"四角内缩"，保证一定开得了局
         const int mx = kFieldW / 5;
         const int my = kFieldH / 5;
@@ -253,7 +271,14 @@ bool Sim::start(const std::array<std::vector<int>, kPlayers>& decks, const Match
     }
     // 出生点周围清 5 格（400 像素）：出兵半径 640，别让玩家一点就"不能放在这里"
     for (int p = 0; p < kPlayers; ++p) terrain_.clear_area(base_pos_[static_cast<std::size_t>(p)], 20);
-    terrain_.ensure_connected(base_pos_.data(), kPlayers);
+    if (config_.prototype) {
+        terrain_.clear_area(kCenter, kPrototypeOutpostRadius / kTileSize);
+        const std::array<Point, kPlayers + 1> destinations{
+            base_pos_[0], base_pos_[1], base_pos_[2], base_pos_[3], kCenter};
+        terrain_.ensure_connected(destinations.data(), static_cast<int>(destinations.size()));
+    } else {
+        terrain_.ensure_connected(base_pos_.data(), kPlayers);
+    }
 
     // 领地：开局每家一块一样大的基地领地（半径 12 格 ≈ 240 像素），之后靠占点扩张
     tile_owner_.assign(static_cast<std::size_t>(kCols * kRows), static_cast<std::int8_t>(-1));
@@ -272,6 +297,9 @@ bool Sim::start(const std::array<std::vector<int>, kPlayers>& decks, const Match
     next_building_id_ = 1;
     weather_ = Weather::Clear;
     weather_until_ = 20 * 40;  // 开局 40 秒后才有第一次天气变化
+    prototype_walls_.clear();
+    prototype_partners_.fill(-1);
+    prototype_truce_until_.fill(0);
     hq_cooldown_ = {0, 0, 0, 0};
     hq_calls_ = 0;
     event_ = RandomEvent::None;
@@ -304,7 +332,13 @@ bool Sim::start(const std::array<std::vector<int>, kPlayers>& decks, const Match
                             : kBaseHp;
         state.base_cd = 0;
         state.eliminated = false;
-        state.rotation = decks[static_cast<std::size_t>(p)];
+        if (config_.prototype) {
+            state.rotation.assign(kPrototypeCards.begin(), kPrototypeCards.end());
+            const Point site = prototype_tower_site(p);
+            terrain_.clear_area(site, 5);
+        } else {
+            state.rotation = decks[static_cast<std::size_t>(p)];
+        }
         state.units.clear();
         state.buildings.clear();
         reset_towers(p);
@@ -324,6 +358,7 @@ void Sim::reset_towers(int p) {
 
 int Sim::tower_cap(int player) const {
     if (player < 0 || player >= kPlayers) return 0;
+    if (config_.prototype) return 3;
     const PlayerState& state = players_[static_cast<std::size_t>(player)];
     int cap = kTowerCapBase + state.res.territory / kTowerCapPerTiles;
     if (tree_taken(player, static_cast<int>(TreeNode::EngineeringCitadel))) cap += 1;
@@ -482,12 +517,58 @@ PlayResult Sim::play_card(int player, int slot, int x, int y) {
 
     PlayerState& state = players_[static_cast<std::size_t>(player)];
     if (state.eliminated) return PlayResult::NotPlaying;
-    if (slot < 0 || slot >= kHandSize) return PlayResult::BadSlot;
+    if (slot < 0 || slot >= (config_.prototype ? static_cast<int>(kPrototypeCards.size()) : kHandSize)) {
+        return PlayResult::BadSlot;
+    }
     if (slot >= static_cast<int>(state.rotation.size())) return PlayResult::BadSlot;
 
+    if (config_.prototype) {
+        const int card_id = prototype_card_id(player, slot);
+        const CardDef& def = prototype_card_def(card_id);
+        if (card_id == kPrototypeArcherCard && !prototype_barracks_online(player)) {
+            return PlayResult::Locked;
+        }
+        if (slot >= kPrototypeHeroSlot && !prototype_building_online(player, BuildingType::Lab)) {
+            return PlayResult::Locked;
+        }
+        if (prototype_squad(player, slot)) return PlayResult::SquadDeployed;
+        const int cost = prototype_card_cost(card_id);
+        if (prototype_resource(player) < cost) return PlayResult::NotEnoughResources;
+        const bool hero = card_id == kPrototypeHeroCard;
+        if (hero || def.kind == CardKind::Spell) {
+            if (!can_place(player, CardKind::Spell, x, y)) return PlayResult::BadPlacement;
+            if (!prototype_visible(player, x, y)) return PlayResult::NoVision;
+            if (hero && (!terrain_.passable(x, y) ||
+                (!can_place(player, CardKind::Unit, x, y) &&
+                 std::none_of(state.units.begin(), state.units.end(), [&](const Unit& unit) {
+                     return unit.hp > 0 && dist2(x, y, unit.x, unit.y) <= 260 * 260;
+                 })))) return PlayResult::BadPlacement;
+            if (def.spell == SpellKind::Barricade && !can_place_barricade(make_barricade(player, x, y))) {
+                return PlayResult::BadPlacement;
+            }
+        } else if (!can_place(player, def.kind, x, y)) {
+            return PlayResult::BadPlacement;
+        }
+        if (def.kind == CardKind::Unit) {
+            Unit squad;
+            squad.id = next_unit_id_++;
+            squad.owner = player;
+            squad.type = def.unit;
+            squad.x = squad.order_x = x;
+            squad.y = squad.order_y = y;
+            squad.hp = squad.max_hp = unit_stat(def.unit).hp * def.count * unit_hp_percent(player) / 100;
+            squad.squad_slot = slot;
+            squad.squad_members = def.count;
+            state.units.push_back(squad);
+            if (hero) apply_spell(player, def, x, y);
+        } else {
+            apply_spell(player, def, x, y);
+        }
+        state.prototype_resource = prototype_resource(player) - cost;
+        return PlayResult::Ok;
+    }
     const int card_id = state.rotation[static_cast<std::size_t>(slot)];
     if (card_id < 0 || card_id >= kCardCount) return PlayResult::UnknownCard;
-
     const CardDef& def = card_def(card_id);
     if (!can_afford(player, card_id)) return PlayResult::NotEnoughResources;
     if (!can_place(player, def.kind, x, y)) return PlayResult::BadPlacement;
@@ -625,13 +706,15 @@ void Sim::apply_spell(int p, const CardDef& def, int x, int y) {
         case SpellKind::Fire:
         case SpellKind::Frost: {
             for (int e = 0; e < kPlayers; ++e) {
-                if (e == p) continue;
+                if (!hostile(p, e)) continue;
                 PlayerState& enemy = players_[static_cast<std::size_t>(e)];
                 if (enemy.eliminated) continue;
                 for (auto& unit : enemy.units) {
                     if (dist2(unit.x, unit.y, x, y) > radius2) continue;
                     if (def.spell == SpellKind::Fire) {
                         unit.hp -= def.amount;
+                    } else if (config_.prototype) {
+                        unit.rooted_ticks = std::max(unit.rooted_ticks, def.duration_ticks);
                     } else {
                         unit.slow_ticks = std::max(unit.slow_ticks, def.duration_ticks);
                     }
@@ -640,6 +723,18 @@ void Sim::apply_spell(int p, const CardDef& def, int x, int y) {
                     for (auto& building : enemy.buildings) {
                         if (dist2(building.x, building.y, x, y) <= radius2) {
                             building.hp -= def.amount;
+                        }
+                    }
+                    if (config_.prototype) {
+                        for (auto& tower : enemy.towers) {
+                            if (dist2(tower.x, tower.y, x, y) <= radius2) tower.hp -= def.amount;
+                        }
+                    }
+                }
+                if (config_.prototype && def.spell == SpellKind::Frost) {
+                    for (auto& tower : enemy.towers) {
+                        if (dist2(tower.x, tower.y, x, y) <= radius2) {
+                            tower.disabled_ticks = std::max(tower.disabled_ticks, def.duration_ticks);
                         }
                     }
                 }
@@ -677,6 +772,29 @@ void Sim::apply_spell(int p, const CardDef& def, int x, int y) {
             }
             break;
         }
+        case SpellKind::Barricade: {
+            auto wall = make_barricade(p, x, y);
+            for (int i = 0; i < kPrototypeWallTiles; ++i) {
+                const int offset = i - kPrototypeWallTiles / 2;
+                const int col = wall.center.x / kTileSize + (wall.vertical ? 0 : offset);
+                const int row = wall.center.y / kTileSize + (wall.vertical ? offset : 0);
+                wall.previous[static_cast<std::size_t>(i)] = terrain_.cell(col, row);
+                terrain_.set_cell(col, row, Tile::Rock);
+            }
+            prototype_walls_.push_back(wall);
+            invalidate_prototype_paths();
+            break;
+        }
+        case SpellKind::Storm: {
+            if (std::erase_if(prototype_walls_, [&](const Barricade& wall) {
+                if (dist2(wall.center.x, wall.center.y, x, y) > radius2) return false;
+                restore_barricade(wall);
+                return true;
+            }) > 0) invalidate_prototype_paths();
+            weather_ = Weather::Storm;
+            weather_until_ = tick_ + kPrototypeStormTicks;
+            break;
+        }
     }
 
     push_effect(p, def, x, y);
@@ -687,13 +805,14 @@ bool Sim::pick_building_target(int p, const Unit& unit, Target& out) const {
     bool found = false;
 
     for (int e = 0; e < kPlayers; ++e) {
-        if (e == p) continue;
+        if (!hostile(p, e)) continue;
         const PlayerState& enemy = players_[static_cast<std::size_t>(e)];
         if (enemy.eliminated) continue;
 
         for (std::size_t i = 0; i < enemy.towers.size(); ++i) {
             const Tower& tower = enemy.towers[i];
             if (tower.hp <= 0) continue;
+            if (!prototype_visible(p, tower.x, tower.y)) continue;
             const int d = dist2(unit.x, unit.y, tower.x, tower.y);
             if (!found || d < best) {
                 found = true;
@@ -709,6 +828,7 @@ bool Sim::pick_building_target(int p, const Unit& unit, Target& out) const {
         for (std::size_t i = 0; i < enemy.buildings.size(); ++i) {
             const Building& building = enemy.buildings[i];
             if (building.hp <= 0) continue;
+            if (!prototype_visible(p, building.x, building.y)) continue;
             const int d = dist2(unit.x, unit.y, building.x, building.y);
             if (!found || d < best) {
                 found = true;
@@ -745,7 +865,7 @@ bool Sim::pick_target(int p, const Unit& unit, int aggro, Target& out) const {
     bool found = false;
 
     for (int e = 0; e < kPlayers; ++e) {
-        if (e == p) continue;
+        if (!hostile(p, e)) continue;
         const PlayerState& enemy = players_[static_cast<std::size_t>(e)];
         if (enemy.eliminated) continue;
         for (std::size_t i = 0; i < enemy.units.size(); ++i) {
@@ -772,7 +892,7 @@ bool Sim::pick_target(int p, const Unit& unit, int aggro, Target& out) const {
         if (d <= node.radius * node.radius && (!found || d < best)) {
             found = true;
             best = d;
-            out.kind = Target::Kind::Node;
+            out.kind = Target::Kind::TownCore;
             out.owner = -1;
             out.index = static_cast<int>(i);
             out.x = node.x;
@@ -809,6 +929,10 @@ void Sim::apply_damage(int p, Unit& attacker, const Target& target) {
     (void)p;
     const UnitStat& stat = unit_stat(attacker.type);
     int dmg = stat.dmg;
+    if (attacker.squad_slot >= 0) {
+        const int members = (attacker.hp * attacker.squad_members + attacker.max_hp - 1) / attacker.max_hp;
+        dmg *= members;
+    }
     if (attacker.buff_ticks > 0) dmg = dmg * 140 / 100;
     dmg = dmg * terrain_.damage_percent(attacker.x, attacker.y) / 100;
 
@@ -817,22 +941,19 @@ void Sim::apply_damage(int p, Unit& attacker, const Target& target) {
     // 只有攻城兵能有效拆建筑：普通兵 35%，攻城兵 300%
     const int building_mult = is_siege_unit(attacker.type) ? kSiegeBuildingDamagePercent
                                                           : kNormalBuildingDamagePercent;
-    PlayerState& enemy = players_[static_cast<std::size_t>(target.owner)];
-
     switch (target.kind) {
-        case Target::Kind::Node: {
-            // 只有城镇核心会被打：普通片区靠近只是"占"
+        case Target::Kind::Node:
+            break;
+        case Target::Kind::TownCore: {
             if (target.index < 0 || target.index >= static_cast<int>(nodes_.size())) return;
             ResourceNode& node = nodes_[static_cast<std::size_t>(target.index)];
-            if (node.kind != NodeKind::Town || node.core_hp <= 0) return;
-            const int mult = is_siege_unit(attacker.type) ? kSiegeBuildingDamagePercent
-                                                          : kNormalBuildingDamagePercent;
-            node.core_hp = std::max(0, node.core_hp - dmg * mult / 100);
-            return;
+            node.core_hp = std::max(0, node.core_hp - dmg * building_mult / 100);
+            break;
         }
         case Target::Kind::Unit: {
-            if (target.index < 0 || target.index >= static_cast<int>(enemy.units.size())) return;
-            Unit& victim = enemy.units[static_cast<std::size_t>(target.index)];
+            auto& units = players_[static_cast<std::size_t>(target.owner)].units;
+            if (target.index < 0 || target.index >= static_cast<int>(units.size())) return;
+            Unit& victim = units[static_cast<std::size_t>(target.index)];
             dmg = dmg * counter_percent(attacker.type, victim.type) / 100;
             // 攻城器械打兵很弱（40%），专业对口才平衡
             if (is_siege_unit(attacker.type)) dmg = dmg * 40 / 100;
@@ -840,7 +961,7 @@ void Sim::apply_damage(int p, Unit& attacker, const Target& target) {
             break;
         }
         case Target::Kind::Tower: {
-            for (auto& tower : enemy.towers) {
+            for (auto& tower : players_[static_cast<std::size_t>(target.owner)].towers) {
                 if (tower.id != target.index) continue;
                 tower.hp -= dmg * building_mult / 100;
                 break;
@@ -848,12 +969,13 @@ void Sim::apply_damage(int p, Unit& attacker, const Target& target) {
             break;
         }
         case Target::Kind::Building: {
-            if (target.index < 0 || target.index >= static_cast<int>(enemy.buildings.size())) return;
-            enemy.buildings[static_cast<std::size_t>(target.index)].hp -= dmg * building_mult / 100;
+            auto& buildings = players_[static_cast<std::size_t>(target.owner)].buildings;
+            if (target.index < 0 || target.index >= static_cast<int>(buildings.size())) return;
+            buildings[static_cast<std::size_t>(target.index)].hp -= dmg * building_mult / 100;
             break;
         }
         case Target::Kind::Base: {
-            enemy.base_hp -= dmg * building_mult / 100;
+            players_[static_cast<std::size_t>(target.owner)].base_hp -= dmg * building_mult / 100;
             break;
         }
     }
@@ -1124,6 +1246,12 @@ PlayResult Sim::upgrade(int player, int node) {
     if (node < 0 || node >= kTreeNodeCount) return PlayResult::BadSlot;
     PlayerState& state = players_[static_cast<std::size_t>(player)];
     if (state.eliminated) return PlayResult::NotPlaying;
+    if (config_.prototype) {
+        if (node < 0 || node > 1) return PlayResult::BadSlot;
+        if (state.prototype_talent != 0 || !prototype_tower_online(player)) return PlayResult::Locked;
+        state.prototype_talent = node + 1;
+        return PlayResult::Ok;
+    }
     if (!tree_available(player, node)) return PlayResult::Locked;  // 前置没到 / 互斥
     const int cost = upgrade_cost_for(player, node);
     if (state.res.tech < cost) return PlayResult::NotEnoughResources;
@@ -1134,12 +1262,14 @@ PlayResult Sim::upgrade(int player, int node) {
     return PlayResult::Ok;
 }
 int Sim::building_cap(int player) const {
+    if (config_.prototype) return 3;
     const PlayerState& state = players_[static_cast<std::size_t>(player)];
     const int hub = tree_taken(player, static_cast<int>(TreeNode::EconomyHub)) ? 1 : 0;
     return std::clamp(4 + state.res.territory / 10 + hub, 4, 11);
 }
 
 PlayResult Sim::discard(int player, int slot) {
+    if (config_.prototype) return PlayResult::Locked;
     if (phase_ != MatchPhase::Playing) return PlayResult::NotPlaying;
     if (player < 0 || player >= kPlayers) return PlayResult::NotPlaying;
     PlayerState& state = players_[static_cast<std::size_t>(player)];
@@ -1189,25 +1319,337 @@ PlayResult Sim::set_building_rally(int player, int index, int x, int y) {
     if (phase_ != MatchPhase::Playing) return PlayResult::NotPlaying;
     if (player < 0 || player >= kPlayers) return PlayResult::NotPlaying;
     PlayerState& state = players_[static_cast<std::size_t>(player)];
+    if (state.eliminated) return PlayResult::NotPlaying;
     if (index < 0 || index >= static_cast<int>(state.buildings.size())) {
         return PlayResult::BadPlacement;
     }
     Building& building = state.buildings[static_cast<std::size_t>(index)];
     if (building.type != BuildingType::Barracks) return PlayResult::BadPlacement;
-    if (x < 0 || y < 0 || x > kFieldW || y > kFieldH) return PlayResult::BadPlacement;
+    if (x < kFieldMargin || x > kFieldW - kFieldMargin ||
+        y < kFieldMargin || y > kFieldH - kFieldMargin || !terrain_.passable(x, y)) {
+        return PlayResult::BadPlacement;
+    }
+    if (config_.prototype && dist2(x, y, kCenter.x, kCenter.y) <=
+        kPrototypeOutpostRadius * kPrototypeOutpostRadius) {
+        x = kCenter.x;
+        y = kCenter.y;
+    }
     building.rally_x = x;
     building.rally_y = y;
+    for (auto& unit : state.units) {
+        if (unit.barracks_id != building.id) continue;
+        unit.order_x = x;
+        unit.order_y = y;
+        unit.path.clear();
+        unit.path_target_x = -1;
+        unit.path_target_y = -1;
+        unit.stuck_ticks = 0;
+    }
     return PlayResult::Ok;
 }
 
-PlayResult Sim::build_tower(int player, int x, int y) {
+Point Sim::prototype_tower_site(int player) const {
+    const Point base = base_position(player);
+    const int dx = kCenter.x - base.x;
+    const int dy = kCenter.y - base.y;
+    const int distance = std::max(1, isqrt(dx * dx + dy * dy));
+    constexpr int forward = 300;
+    return {base.x + dx * forward / distance, base.y + dy * forward / distance};
+}
+
+int Sim::prototype_capacity(int player) const {
+    const bool holds_outpost = config_.prototype && nodes_.front().owner == player;
+    return 1 + static_cast<int>(prototype_tower_online(player)) + static_cast<int>(holds_outpost);
+}
+
+bool Sim::prototype_tower_online(int player) const {
+    const auto& towers = this->player(player).towers;
+    return std::any_of(towers.begin(), towers.end(), [](const Tower& tower) {
+        return tower.kind == TowerKind::Frontline && tower.hp > 0 && tower.complete();
+    });
+}
+
+bool Sim::prototype_barracks_online(int player) const {
+    return prototype_building_online(player, BuildingType::Barracks);
+}
+
+bool Sim::prototype_building_online(int player, BuildingType type) const {
+    const auto& buildings = this->player(player).buildings;
+    return std::any_of(buildings.begin(), buildings.end(), [type](const Building& building) {
+        return building.type == type && building.hp > 0 && building.ready;
+    });
+}
+
+int Sim::prototype_resource(int player) const {
+    return std::min(this->player(player).prototype_resource, prototype_capacity(player));
+}
+
+const Unit* Sim::prototype_squad(int player, int slot) const {
+    const auto& units = this->player(player).units;
+    const auto match = std::find_if(units.begin(), units.end(), [slot](const Unit& unit) {
+        return unit.hp > 0 && unit.squad_slot == slot;
+    });
+    return match == units.end() ? nullptr : &*match;
+}
+
+int Sim::prototype_card_id(int player, int slot) const {
+    if (slot != 0) return kPrototypeCards[static_cast<std::size_t>(slot)];
+    const Unit* squad = prototype_squad(player, slot);
+    if (squad) {
+        if (squad->type == UnitType::Shield) return kPrototypeShieldCard;
+        if (squad->type == UnitType::Rider) return kPrototypeRiderCard;
+        return kPrototypeSpearCard;
+    }
+    const int talent = this->player(player).prototype_talent;
+    if (talent == 1) return kPrototypeShieldCard;
+    if (talent == 2) return kPrototypeRiderCard;
+    return kPrototypeSpearCard;
+}
+
+PlayResult Sim::order_prototype_squad(int player, int slot, SquadOrder order, int x, int y) {
+    if (!config_.prototype || phase_ != MatchPhase::Playing || player < 0 || player >= kPlayers ||
+        eliminated(player)) return PlayResult::NotPlaying;
+    if ((slot != 0 && slot != 1 && slot != kPrototypeHeroSlot) ||
+        order > SquadOrder::Retreat) return PlayResult::BadSlot;
+    if (order == SquadOrder::Retreat) {
+        const Point base = base_position(player);
+        x = base.x;
+        y = base.y;
+    }
+    if (x < kFieldMargin || x > kFieldW - kFieldMargin ||
+        y < kFieldMargin || y > kFieldH - kFieldMargin || !terrain_.passable(x, y)) {
+        return PlayResult::BadPlacement;
+    }
+    for (Unit& unit : players_[static_cast<std::size_t>(player)].units) {
+        if (unit.hp <= 0 || unit.squad_slot != slot) continue;
+        unit.squad_order = order;
+        unit.order_x = x;
+        unit.order_y = y;
+        unit.path.clear();
+        unit.path_target_x = -1;
+        unit.path_target_y = -1;
+        unit.stuck_ticks = 0;
+        return PlayResult::Ok;
+    }
+    return PlayResult::SquadUnavailable;
+}
+
+PlayResult Sim::build_prototype_barracks(int player, int x, int y) {
+    if (!config_.prototype || phase_ != MatchPhase::Playing || player < 0 || player >= kPlayers) {
+        return PlayResult::NotPlaying;
+    }
+    auto& state = players_[static_cast<std::size_t>(player)];
+    if (state.eliminated) return PlayResult::NotPlaying;
+    if (tick_ < state.build_ready_tick) return PlayResult::Cooldown;
+    if (std::any_of(state.buildings.begin(), state.buildings.end(), [](const Building& building) {
+        return building.type == BuildingType::Barracks && building.hp > 0;
+    })) return PlayResult::TooManyBuildings;
+    const Point site = prototype_tower_site(player);
+    if (!can_place(player, CardKind::Building, x, y) || !footprint_ok(player, x, y, false) ||
+        dist2(x, y, site.x, site.y) < kTowerMinSpacing * kTowerMinSpacing) {
+        return PlayResult::BadPlacement;
+    }
+    const CardDef& barracks = card_def(card_pool(state.alliance)[2]);
+    spawn_building(player, barracks, x, y);
+    state.build_ready_tick = tick_ + kPrototypeBuildCooldown;
+    return PlayResult::Ok;
+}
+
+PlayResult Sim::build_prototype_support(int p, PrototypeBuild build, int x, int y) {
+    if (!config_.prototype || phase_ != MatchPhase::Playing || p < 0 || p >= kPlayers || eliminated(p)) {
+        return PlayResult::NotPlaying;
+    }
+    if (build == PrototypeBuild::Arrow || build == PrototypeBuild::Frost) {
+        return build_tower(p, x, y, build == PrototypeBuild::Arrow ? TowerKind::Arrow : TowerKind::Frost);
+    }
+    if (build != PrototypeBuild::Tactics && build != PrototypeBuild::Scout) return PlayResult::BadSlot;
+    auto& state = players_[static_cast<std::size_t>(p)];
+    if (tick_ < state.build_ready_tick) return PlayResult::Cooldown;
+    const bool scout = build == PrototypeBuild::Scout;
+    const BuildingType type = scout ? BuildingType::Workshop : BuildingType::Lab;
+    if (std::any_of(state.buildings.begin(), state.buildings.end(), [type](const Building& building) {
+        return building.type == type && building.hp > 0;
+    })) return PlayResult::TooManyBuildings;
+    if (!can_place(p, CardKind::Spell, x, y) || !footprint_ok(p, x, y, false)) {
+        return PlayResult::BadPlacement;
+    }
+    if (!can_place(p, CardKind::Building, x, y) &&
+        (!scout || std::none_of(state.units.begin(), state.units.end(), [&](const Unit& unit) {
+            return unit.hp > 0 && dist2(unit.x, unit.y, x, y) <= 270 * 270;
+        }))) return PlayResult::BadPlacement;
+    const Point site = prototype_tower_site(p);
+    if (dist2(site.x, site.y, x, y) < kTowerMinSpacing * kTowerMinSpacing) return PlayResult::BadPlacement;
+    const int id = scout ? 32 + static_cast<int>(state.alliance) : card_pool(state.alliance)[3];
+    spawn_building(p, card_def(id), x, y);
+    state.build_ready_tick = tick_ + kPrototypeBuildCooldown;
+    return PlayResult::Ok;
+}
+
+int Sim::prototype_ally(int p) const {
+    if (!config_.prototype || prototype_truce_until_[p] <= tick_ || eliminated(p)) return -1;
+    const int partner = prototype_partners_[p];
+    return partner >= 0 && !eliminated(partner) ? partner : -1;
+}
+
+int Sim::prototype_truce_left(int p) const {
+    return prototype_ally(p) >= 0 ? prototype_truce_until_[p] - tick_ : 0;
+}
+
+bool Sim::hostile(int p, int other) const {
+    return p != other && prototype_ally(p) != other;
+}
+
+PlayResult Sim::offer_prototype_truce(int p, int partner) {
+    if (!config_.prototype || phase_ != MatchPhase::Playing || p < 0 || p >= kPlayers || eliminated(p)) {
+        return PlayResult::NotPlaying;
+    }
+    if (partner < 0 || partner >= kPlayers || partner == p || eliminated(partner)) {
+        return PlayResult::TruceUnavailable;
+    }
+    const auto available = [&](int index) {
+        return prototype_truce_until_[index] == 0 ||
+               tick_ >= prototype_truce_until_[index] + kPrototypeTruceCooldown;
+    };
+    if (tick_ < opening_ticks() || !available(p) || !available(partner)) {
+        return PlayResult::TruceUnavailable;
+    }
+    prototype_partners_[p] = partner;
+    prototype_partners_[partner] = p;
+    prototype_truce_until_[p] = prototype_truce_until_[partner] = tick_ + kPrototypeTruceTicks;
+    return PlayResult::Ok;
+}
+
+bool Sim::own_prototype_vision(int p, int x, int y) const {
+    const auto near = [x, y](int sx, int sy, int radius) {
+        return dist2(x, y, sx, sy) <= radius * radius;
+    };
+    const auto& state = player(p);
+    if (state.eliminated) return false;
+    const Point base = base_position(p);
+    if (near(base.x, base.y, 640)) return true;
+    for (const auto& unit : state.units) {
+        const int radius = unit.squad_slot == kPrototypeHeroSlot ? 430 : 350;
+        if (unit.hp > 0 && near(unit.x, unit.y, radius)) return true;
+    }
+    for (const auto& tower : state.towers) {
+        if (tower.hp > 0 && near(tower.x, tower.y, tower.complete() ? 380 : 110)) return true;
+    }
+    for (const auto& building : state.buildings) {
+        const int radius = building.type == BuildingType::Workshop && building.ready ? 740 : 200;
+        if (building.hp > 0 && near(building.x, building.y, radius)) return true;
+    }
+    return nodes_.front().owner == p && near(kCenter.x, kCenter.y, 310);
+}
+
+bool Sim::prototype_visible(int p, int x, int y) const {
+    if (!config_.prototype || own_prototype_vision(p, x, y)) return true;
+    const int ally = prototype_ally(p);
+    return ally >= 0 && own_prototype_vision(ally, x, y);
+}
+
+int Sim::prototype_regen_ticks(int p) const {
+    return weather_ == Weather::Storm && player(p).alliance == Alliance::Order
+        ? 3 * kTickHz : kPrototypeResourceTicks;
+}
+
+int Sim::prototype_weather_left() const {
+    return weather_ == Weather::Storm ? std::max(0, weather_until_ - tick_) : 0;
+}
+
+Barricade Sim::make_barricade(int p, int x, int y) const {
+    const Point base = base_position(p);
+    return Barricade{
+        Point{x / kTileSize * kTileSize + kTileSize / 2, y / kTileSize * kTileSize + kTileSize / 2},
+        p, tick_ + kPrototypeWallTicks, std::abs(x - base.x) >= std::abs(y - base.y)};
+}
+
+bool Sim::can_place_barricade(const Barricade& wall) const {
+    for (const auto& existing : prototype_walls_) {
+        if (existing.owner == wall.owner) return false;
+    }
+    int open_tiles = 0;
+    for (int i = -kPrototypeWallTiles / 2; i <= kPrototypeWallTiles / 2; ++i) {
+        const int x = wall.center.x + (wall.vertical ? 0 : i * kTileSize);
+        const int y = wall.center.y + (wall.vertical ? i * kTileSize : 0);
+        if (!can_place(wall.owner, CardKind::Spell, x, y)) return false;
+        const auto covers = [x, y](int ox, int oy, int margin) {
+            return std::abs(x - ox) <= margin && std::abs(y - oy) <= margin;
+        };
+        for (const auto& existing : prototype_walls_) {
+            const int long_side = kPrototypeWallTiles / 2 * kTileSize;
+            if (std::abs(existing.center.x - x) <= (existing.vertical ? 0 : long_side) &&
+                std::abs(existing.center.y - y) <= (existing.vertical ? long_side : 0)) return false;
+        }
+        for (int p = 0; p < kPlayers; ++p) {
+            const Point base = base_position(p);
+            if (covers(base.x, base.y, 65)) return false;
+            for (const auto& unit : player(p).units) {
+                if (unit.hp > 0 && covers(unit.x, unit.y, 18)) return false;
+            }
+            for (const auto& tower : player(p).towers) {
+                if (tower.hp > 0 && covers(tower.x, tower.y, 50)) return false;
+            }
+            for (const auto& building : player(p).buildings) {
+                if (building.hp > 0 && covers(building.x, building.y, 50)) return false;
+            }
+        }
+        if (terrain_.passable(x, y)) ++open_tiles;
+    }
+    return open_tiles >= 5;
+}
+
+void Sim::restore_barricade(const Barricade& wall) {
+    for (int i = 0; i < kPrototypeWallTiles; ++i) {
+        const int offset = i - kPrototypeWallTiles / 2;
+        const int col = wall.center.x / kTileSize + (wall.vertical ? 0 : offset);
+        const int row = wall.center.y / kTileSize + (wall.vertical ? offset : 0);
+        terrain_.set_cell(col, row, wall.previous[static_cast<std::size_t>(i)]);
+    }
+}
+
+void Sim::invalidate_prototype_paths() {
+    for (auto& state : players_) {
+        for (auto& unit : state.units) {
+            unit.path.clear();
+            unit.path_target_x = -1;
+            unit.path_target_y = -1;
+            unit.stuck_ticks = 0;
+        }
+    }
+}
+
+void Sim::tick_prototype_battlefield() {
+    if (weather_ == Weather::Storm && tick_ >= weather_until_) weather_ = Weather::Clear;
+    if (std::erase_if(prototype_walls_, [&](const Barricade& wall) {
+        if (tick_ < wall.until) return false;
+        restore_barricade(wall);
+        return true;
+    }) > 0) invalidate_prototype_paths();
+}
+
+PlayResult Sim::build_tower(int player, int x, int y, TowerKind kind) {
     if (phase_ != MatchPhase::Playing) return PlayResult::NotPlaying;
     if (player < 0 || player >= kPlayers) return PlayResult::NotPlaying;
     PlayerState& state = players_[static_cast<std::size_t>(player)];
     if (state.eliminated) return PlayResult::NotPlaying;
 
+    if (config_.prototype) {
+        if (tick_ < state.build_ready_tick) return PlayResult::Cooldown;
+        if (std::any_of(state.towers.begin(), state.towers.end(), [kind](const Tower& tower) {
+            return tower.kind == kind && tower.hp > 0;
+        })) return PlayResult::TooManyBuildings;
+        const Point site = prototype_tower_site(player);
+        if (kind == TowerKind::Frontline) {
+            if (x != site.x || y != site.y) return PlayResult::BadPlacement;
+        } else if (!can_place(player, CardKind::Building, x, y) ||
+                   dist2(x, y, site.x, site.y) < kTowerMinSpacing * kTowerMinSpacing) {
+            return PlayResult::BadPlacement;
+        }
+    } else if (kind != TowerKind::Frontline) {
+        return PlayResult::Locked;
+    }
     if (tower_count(player) >= tower_cap(player)) return PlayResult::TooManyBuildings;
-    if (!footprint_ok(player, x, y, true)) return PlayResult::BadPlacement;
+    if (!footprint_ok(player, x, y, !config_.prototype)) return PlayResult::BadPlacement;
     // 塔和塔之间仍然要留间距（和塔卡一致）
     for (const auto& other : players_) {
         for (const auto& tower : other.towers) {
@@ -1216,22 +1658,25 @@ PlayResult Sim::build_tower(int player, int x, int y) {
             }
         }
     }
-    if (state.res.materiel < kTowerBuildMateriel) return PlayResult::NotEnoughResources;
-    if (state.res.energy < kTowerBuildEnergy) return PlayResult::NotEnoughResources;
-
     const Point origin = footprint_origin(x, y);
-    const int center_x = (origin.x + kFootprintTiles / 2) * kTileSize;
-    const int center_y = (origin.y + kFootprintTiles / 2) * kTileSize;
-
-    state.res.materiel -= kTowerBuildMateriel;
-    state.res.energy -= kTowerBuildEnergy;
+    const int center_x = config_.prototype ? x : (origin.x + kFootprintTiles / 2) * kTileSize;
+    const int center_y = config_.prototype ? y : (origin.y + kFootprintTiles / 2) * kTileSize;
+    if (config_.prototype) {
+        state.build_ready_tick = tick_ + kPrototypeBuildCooldown;
+    } else {
+        if (state.res.materiel < kTowerBuildMateriel) return PlayResult::NotEnoughResources;
+        if (state.res.energy < kTowerBuildEnergy) return PlayResult::NotEnoughResources;
+        state.res.materiel -= kTowerBuildMateriel;
+        state.res.energy -= kTowerBuildEnergy;
+    }
 
     Tower tower;
     tower.owner = player;
+    tower.kind = kind;
     tower.id = next_tower_id_++;
     tower.x = center_x;
     tower.y = center_y;
-    int tower_base_hp = kTowerHp;
+    int tower_base_hp = kind == TowerKind::Frontline ? kTowerHp : 460;
     if (state.alliance == Alliance::Vanguard) {
         tower_base_hp = tower_base_hp * kVanguardHpPercent / 100;
     }
@@ -1245,6 +1690,7 @@ PlayResult Sim::build_tower(int player, int x, int y) {
 }
 
 PlayResult Sim::repair(int player, int kind, int index) {
+    if (config_.prototype) return PlayResult::Locked;
     if (phase_ != MatchPhase::Playing) return PlayResult::NotPlaying;
     if (player < 0 || player >= kPlayers) return PlayResult::NotPlaying;
     PlayerState& state = players_[static_cast<std::size_t>(player)];
@@ -1306,6 +1752,7 @@ PlayResult Sim::demolish(int player, int kind, int index) {
 }
 
 PlayResult Sim::call_hq(int p, int x, int y) {
+    if (config_.prototype) return PlayResult::Locked;
     if (phase_ != MatchPhase::Playing) return PlayResult::NotPlaying;
     if (p < 0 || p >= kPlayers) return PlayResult::NotPlaying;
     PlayerState& state = players_[static_cast<std::size_t>(p)];
@@ -1405,6 +1852,7 @@ void Sim::tick_production(int p) {
                 break;
             }
             case BuildingType::Barracks: {
+                if (config_.prototype) break;
                 if (building.yield_ticks >= kBarracksTicks) {
                     building.yield_ticks -= kBarracksTicks;
                     add_manpower(state, 1);
@@ -1426,6 +1874,9 @@ void Sim::tick_production(int p) {
                         unit.id = next_unit_id_++;
                         unit.owner = p;
                         unit.type = type;
+                        unit.barracks_id = building.id;
+                        unit.order_x = building.rally_x;
+                        unit.order_y = building.rally_y;
                         const int slot = static_cast<int>(building.id) % 8;
                         unit.x = std::clamp(building.x + kTrainDx[static_cast<std::size_t>(slot)],
                                             kFieldMargin, kFieldW - kFieldMargin);
@@ -1443,6 +1894,7 @@ void Sim::tick_production(int p) {
             case BuildingType::Tower:
                 break;  // 塔不产出，塔的攻击在 tick_towers 里
             case BuildingType::Workshop: {
+                if (config_.prototype) break;
                 if (!building.ready) break;
                 const int train_ticks = train_ticks_for(p);
                 if (building.train_ticks < train_ticks) ++building.train_ticks;
@@ -1488,7 +1940,7 @@ void Sim::tick_towers(int p) {
 
     // 1) 工地推进：每 tick +1，和建筑一个节奏（工程树/工程兵不影响，塔只认时间）
     for (auto& tower : state.towers) {
-        if (tower.complete()) continue;
+        if (tower.complete() || tower.hp <= 0) continue;
         ++tower.build_ticks;
         if (tower.complete()) tower.hp = tower.max_hp;  // 完工瞬间补满
     }
@@ -1496,21 +1948,28 @@ void Sim::tick_towers(int p) {
     // 2) 完工的塔才开火
     for (auto& tower : state.towers) {
         if (!tower.complete() || tower.hp <= 0) continue;
+        if (tower.disabled_ticks > 0) {
+            --tower.disabled_ticks;
+            continue;
+        }
         if (tower.cd > 0) --tower.cd;
+        int reach = kTowerRange;
+        if (tower.kind == TowerKind::Arrow) reach += 55;
+        if (tower.kind == TowerKind::Frost) reach -= 35;
+        const int tower_range = reach * range_percent() / 100;
 
         int best = 0x7FFFFFFF;
         int target_owner = -1;
         int target_index = -1;
 
         for (int e = 0; e < kPlayers; ++e) {
-            if (e == p) continue;
+            if (!hostile(p, e)) continue;
             const PlayerState& enemy = players_[static_cast<std::size_t>(e)];
             if (enemy.eliminated) continue;
             for (std::size_t i = 0; i < enemy.units.size(); ++i) {
                 const Unit& unit = enemy.units[i];
                 if (unit.hp <= 0) continue;
                 const int d = dist2(tower.x, tower.y, unit.x, unit.y);
-                const int tower_range = kTowerRange * range_percent() / 100;
                 if (d <= tower_range * tower_range && d < best) {
                     best = d;
                     target_owner = e;
@@ -1520,10 +1979,16 @@ void Sim::tick_towers(int p) {
         }
 
         if (target_owner >= 0 && target_index >= 0 && tower.cd == 0) {
-            players_[static_cast<std::size_t>(target_owner)]
-                .units[static_cast<std::size_t>(target_index)]
-                .hp -= kTowerDmg;
-            tower.cd = kTowerAtkTicks;
+            auto& unit = players_[static_cast<std::size_t>(target_owner)]
+                .units[static_cast<std::size_t>(target_index)];
+            if (tower.kind == TowerKind::Frost) {
+                unit.hp -= 9;
+                unit.slow_ticks = std::max(unit.slow_ticks, kTickHz + kTickHz / 2);
+                tower.cd = kTickHz;
+            } else {
+                unit.hp -= tower.kind == TowerKind::Arrow ? 16 : kTowerDmg;
+                tower.cd = kTowerAtkTicks;
+            }
         }
     }
 
@@ -1544,7 +2009,7 @@ void Sim::tick_base(int p) {
     int target_index = -1;
 
     for (int e = 0; e < kPlayers; ++e) {
-        if (e == p) continue;
+        if (!hostile(p, e)) continue;
         const PlayerState& enemy = players_[static_cast<std::size_t>(e)];
         if (enemy.eliminated) continue;
         for (std::size_t i = 0; i < enemy.units.size(); ++i) {
@@ -1627,7 +2092,9 @@ void Sim::tick_nodes() {
             const PlayerState& state = players_[static_cast<std::size_t>(p)];
             if (state.eliminated) continue;
             for (const auto& unit : state.units) {
-                if (dist2(unit.x, unit.y, node.x, node.y) <= node.radius * node.radius) ++counts[p];
+                if (unit.hp > 0 && dist2(unit.x, unit.y, node.x, node.y) <= node.radius * node.radius) {
+                    ++counts[p];
+                }
             }
         }
 
@@ -1638,6 +2105,26 @@ void Sim::tick_nodes() {
                 leader_count = counts[p];
                 leader = p;
             }
+        }
+
+        if (node.kind == NodeKind::Outpost) {
+            if (node.owner >= 0 && player(node.owner).eliminated) node.owner = -1;
+            node.contested = false;
+            if (leader >= 0) {
+                for (int p = 0; p < kPlayers; ++p) {
+                    if (counts[p] > 0 && hostile(leader, p)) node.contested = true;
+                }
+            }
+            const bool capturing = leader >= 0 && (node.owner < 0 || hostile(leader, node.owner)) &&
+                                   !node.contested && tick_ >= opening_ticks();
+            if (!capturing || node.capturer != leader) node.progress = 0;
+            node.capturer = capturing ? leader : -1;
+            if (capturing && ++node.progress >= kNodeCaptureTicks) {
+                node.owner = leader;
+                node.capturer = -1;
+                node.progress = 0;
+            }
+            continue;
         }
 
         // 城镇据点：核心没打掉之前不能占；核心打掉后守军炮台也停火
@@ -1809,7 +2296,7 @@ void Sim::rebuild_flow() {
 
 bool Sim::holding_for_node(int p, const Unit& unit) const {
     for (const auto& node : nodes_) {
-        if (node.owner == p) continue;
+        if (node.owner == p || !node.active || node.core_hp > 0) continue;
         // 用每个片区自己的半径：以前写死 240，小队会在半径 240 停住，
         // 而小片区半径只有 160 —— 结果永远站在圈外，占点进度一直是 0
         if (dist2(unit.x, unit.y, node.x, node.y) > node.radius * node.radius) continue;
@@ -1878,27 +2365,33 @@ bool Sim::nav_passable(int col, int row) const {
 // 地图 60×40 = 2400 格，单次搜索很小；只在"目标变了 / 路径走完"时重算。
 bool Sim::find_path(int sx, int sy, int gx, int gy, std::vector<Point>& out) const {
     out.clear();
-    constexpr int kNavTiles = 4;
-    constexpr int kNavCols = kCols / kNavTiles;
-    constexpr int kNavRows = kRows / kNavTiles;
-    const int nav_px = kTileSize * kNavTiles;
+    // 石墙只有一块砖厚，有墙时按砖寻路，避免 4×4 导航格把墙平均掉。
+    const bool fine_grid = config_.prototype && !prototype_walls_.empty();
+    const int nav_tiles = fine_grid ? 1 : 4;
+    const int nav_cols = kCols / nav_tiles;
+    const int nav_rows = kRows / nav_tiles;
+    const int nav_px = kTileSize * nav_tiles;
+    const auto passable = [&](int c, int r) {
+        return fine_grid ? terrain_.passable(c * nav_px + nav_px / 2, r * nav_px + nav_px / 2)
+                         : nav_passable(c, r);
+    };
     const int start_col = sx / nav_px;
     const int start_row = sy / nav_px;
     int goal_col = gx / nav_px;
     int goal_row = gy / nav_px;
-    if (start_col < 0 || start_col >= kNavCols || start_row < 0 || start_row >= kNavRows) return false;
-    if (goal_col < 0 || goal_col >= kNavCols || goal_row < 0 || goal_row >= kNavRows) return false;
+    if (start_col < 0 || start_col >= nav_cols || start_row < 0 || start_row >= nav_rows) return false;
+    if (goal_col < 0 || goal_col >= nav_cols || goal_row < 0 || goal_row >= nav_rows) return false;
 
     // 目标格可能是建筑/基地（本身不可通行或者被占），就近找一个可走的落点
-    if (!nav_passable(goal_col, goal_row)) {
+    if (!passable(goal_col, goal_row)) {
         bool fixed = false;
         for (int radius = 1; radius <= 4 && !fixed; ++radius) {
             for (int dr = -radius; dr <= radius && !fixed; ++dr) {
                 for (int dc = -radius; dc <= radius && !fixed; ++dc) {
                     const int c = goal_col + dc;
                     const int r = goal_row + dr;
-                    if (c < 0 || c >= kNavCols || r < 0 || r >= kNavRows) continue;
-                    if (!nav_passable(c, r)) continue;
+                    if (c < 0 || c >= nav_cols || r < 0 || r >= nav_rows) continue;
+                    if (!passable(c, r)) continue;
                     goal_col = c;
                     goal_row = r;
                     fixed = true;
@@ -1908,12 +2401,12 @@ bool Sim::find_path(int sx, int sy, int gx, int gy, std::vector<Point>& out) con
         if (!fixed) return false;
     }
 
-    constexpr int kCells = kNavCols * kNavRows;
+    const int cells = nav_cols * nav_rows;
     std::array<int, 8> dx{1, -1, 0, 0, 1, 1, -1, -1};
     std::array<int, 8> dy{0, 0, 1, -1, 1, -1, 1, -1};
 
-    std::vector<int> cost(static_cast<std::size_t>(kCells), -1);
-    std::vector<int> parent(static_cast<std::size_t>(kCells), -1);
+    std::vector<int> cost(static_cast<std::size_t>(cells), -1);
+    std::vector<int> parent(static_cast<std::size_t>(cells), -1);
     // 小地图上一格 80 像素，代价用 10/14 的整数
     const auto heuristic = [&](int c, int r) {
         const int dx_abs = std::abs(c - goal_col);
@@ -1927,8 +2420,8 @@ bool Sim::find_path(int sx, int sy, int gx, int gy, std::vector<Point>& out) con
     };
     std::priority_queue<Node, std::vector<Node>, std::greater<Node>> open;
 
-    const int start = start_row * kNavCols + start_col;
-    const int goal = goal_row * kNavCols + goal_col;
+    const int start = start_row * nav_cols + start_col;
+    const int goal = goal_row * nav_cols + goal_col;
     cost[static_cast<std::size_t>(start)] = 0;
     open.push(Node{heuristic(start_col, start_row), start});
 
@@ -1940,8 +2433,8 @@ bool Sim::find_path(int sx, int sy, int gx, int gy, std::vector<Point>& out) con
             found = true;
             break;
         }
-        const int c = current.index % kNavCols;
-        const int r = current.index / kNavCols;
+        const int c = current.index % nav_cols;
+        const int r = current.index / nav_cols;
         const int base_cost = cost[static_cast<std::size_t>(current.index)];
         // 已经用更短路径到达过（简单去重）
         if (current.estimate > base_cost + heuristic(c, r)) continue;
@@ -1949,14 +2442,14 @@ bool Sim::find_path(int sx, int sy, int gx, int gy, std::vector<Point>& out) con
         for (int i = 0; i < 8; ++i) {
             const int nc = c + dx[static_cast<std::size_t>(i)];
             const int nr = r + dy[static_cast<std::size_t>(i)];
-            if (nc < 0 || nc >= kNavCols || nr < 0 || nr >= kNavRows) continue;
-            if (!nav_passable(nc, nr)) continue;
+            if (nc < 0 || nc >= nav_cols || nr < 0 || nr >= nav_rows) continue;
+            if (!passable(nc, nr)) continue;
             const bool diagonal = i >= 4;
             if (diagonal) {
-                if (!nav_passable(c + dx[static_cast<std::size_t>(i)], r)) continue;
-                if (!nav_passable(c, r + dy[static_cast<std::size_t>(i)])) continue;
+                if (!passable(c + dx[static_cast<std::size_t>(i)], r)) continue;
+                if (!passable(c, r + dy[static_cast<std::size_t>(i)])) continue;
             }
-            const int next = nr * kNavCols + nc;
+            const int next = nr * nav_cols + nc;
             const int next_cost = base_cost + (diagonal ? 14 : 10);
             int& known = cost[static_cast<std::size_t>(next)];
             if (known >= 0 && known <= next_cost) continue;
@@ -1970,8 +2463,8 @@ bool Sim::find_path(int sx, int sy, int gx, int gy, std::vector<Point>& out) con
     // 回溯成世界坐标航点（去掉起点格）
     int cursor = goal;
     while (cursor >= 0 && cursor != start) {
-        const int c = cursor % kNavCols;
-        const int r = cursor / kNavCols;
+        const int c = cursor % nav_cols;
+        const int r = cursor / nav_cols;
         out.push_back(Point{c * nav_px + nav_px / 2, r * nav_px + nav_px / 2});
         cursor = parent[static_cast<std::size_t>(cursor)];
     }
@@ -1992,10 +2485,11 @@ void Sim::follow_path(int p, Unit& unit, int speed, int target_x, int target_y) 
         }
     }
 
+    const int arrive = config_.prototype && !prototype_walls_.empty() ? 6 : 48;
     while (!unit.path.empty()) {
         const Point waypoint = unit.path.front();
         const int d2 = dist2(unit.x, unit.y, waypoint.x, waypoint.y);
-        if (d2 > 48 * 48) break;
+        if (d2 > arrive * arrive) break;
         unit.path.erase(unit.path.begin());
     }
 
@@ -2077,13 +2571,18 @@ void Sim::tick_units(int p) {
         if (unit.slow_ticks > 0) --unit.slow_ticks;
         if (unit.buff_ticks > 0) --unit.buff_ticks;
         if (unit.cd > 0) --unit.cd;
+        if (unit.rooted_ticks > 0) {
+            --unit.rooted_ticks;
+            continue;
+        }
 
         const UnitStat& stat = unit_stat(unit.type);
         Target target;
-        if (!pick_target(p, unit, stat.aggro * range_percent() / 100, target)) continue;
-
-        const int distance = isqrt(dist2(unit.x, unit.y, target.x, target.y));
-        if (distance <= stat.range && target.kind != Target::Kind::Node) {
+        const bool squad = unit.squad_slot >= 0;
+        const bool retreating = squad && unit.squad_order == SquadOrder::Retreat;
+        const bool has_target = !retreating && pick_target(p, unit, stat.aggro * range_percent() / 100, target);
+        if (has_target && target.kind != Target::Kind::Node &&
+            isqrt(dist2(unit.x, unit.y, target.x, target.y)) <= stat.range) {
             if (unit.cd == 0) {
                 apply_damage(p, unit, target);
                 unit.cd = stat.atk_ticks;
@@ -2091,30 +2590,32 @@ void Sim::tick_units(int p) {
             continue;
         }
 
-        // 站在别人（或中立）的资源点上就别急着赶路，先把它占下来。
-        // 不然部队只是"路过"，占点进度刚涨一点就走了，地图资源点永远抢不下来。
-        if (target.kind != Target::Kind::Unit && holding_for_node(p, unit)) continue;
-
-        // 兵营指定了攻击区域：先往那儿走，到了再恢复正常的索敌逻辑
-        if (unit.order_x >= 0 && unit.order_y >= 0) {
-            const int odx = unit.order_x - unit.x;
-            const int ody = unit.order_y - unit.y;
-            const int od2 = odx * odx + ody * ody;
-            if (od2 <= 140 * 140) {
+        const bool reached_order = unit.order_x >= 0 &&
+            dist2(unit.x, unit.y, unit.order_x, unit.order_y) <= 80 * 80;
+        bool engaging = has_target &&
+                        (target.kind == Target::Kind::Unit || target.kind == Target::Kind::TownCore);
+        if (squad && reached_order) {
+            if (retreating) unit.squad_order = SquadOrder::Hold;
+            if (unit.squad_order != SquadOrder::Attack) continue;
+            engaging = has_target && target.kind != Target::Kind::Node &&
+                       dist2(target.x, target.y, unit.order_x, unit.order_y) <= 240 * 240;
+            if (!engaging) continue;
+        }
+        // 据点集结指令会留兵守圈，改派后再离开。
+        if (!squad && reached_order) {
+            const bool holding_outpost = config_.prototype &&
+                                         unit.order_x == kCenter.x && unit.order_y == kCenter.y;
+            if (holding_outpost) {
+                if (!engaging) continue;
+            } else {
                 unit.order_x = -1;
                 unit.order_y = -1;
-            } else {
-                int order_speed = stat.speed * terrain_.speed_percent(unit.x, unit.y) / 100;
-                if (unit.slow_ticks > 0) order_speed = order_speed / 2;
-                order_speed = std::max(1, order_speed * weather_speed_percent() / 100);
-                const int step = std::max(1, order_speed / kTickHz);
-                const int len = std::max(1, isqrt(od2));
-                unit.x += odx * step / len;
-                unit.y += ody * step / len;
-                unit.x = std::clamp(unit.x, kFieldMargin, kFieldW - kFieldMargin);
-                unit.y = std::clamp(unit.y, kFieldMargin, kFieldH - kFieldMargin);
-                continue;
             }
+        }
+        if (unit.order_x >= 0 && !engaging) {
+            target = Target{Target::Kind::Node, p, 0, unit.order_x, unit.order_y};
+        } else if (!has_target || (!engaging && holding_for_node(p, unit))) {
+            continue;
         }
 
         // stat.speed 的单位是「像素/秒」，每 tick 只能走整数像素：
@@ -2130,7 +2631,7 @@ void Sim::tick_units(int p) {
         if (speed <= 0) continue;
 
         // 开局期：兵原地守着，别 7 秒就冲出家门
-        if (tick_ < kOpeningTicks) continue;
+        if (tick_ < opening_ticks()) continue;
 
         // 追敌兵直接走直线（距离近）；打建筑/基地走 A*（要绕湖绕山）
         const int before_x = unit.x;
@@ -2205,15 +2706,25 @@ void Sim::check_end() {
     if (tick_ >= match_ticks()) {
         phase_ = MatchPhase::Finished;
         int best_hp = -1;
+        int best_nodes = 0;
         int best_player = -1;
         bool tie = false;
         for (int p = 0; p < kPlayers; ++p) {
-            const int hp = players_[static_cast<std::size_t>(p)].base_hp;
-            if (hp > best_hp) {
+            const PlayerState& state = player(p);
+            // Compare remaining HP fractions with integers when starting HP differs.
+            const int hp = config_.prototype
+                ? state.base_hp * (state.alliance == Alliance::Vanguard ? 100 : kVanguardHpPercent)
+                : state.base_hp;
+            const int nodes = config_.prototype
+                ? static_cast<int>(std::count_if(nodes_.begin(), nodes_.end(),
+                                                 [p](const ResourceNode& node) { return node.owner == p; }))
+                : 0;
+            if (hp > best_hp || (hp == best_hp && nodes > best_nodes)) {
                 best_hp = hp;
+                best_nodes = nodes;
                 best_player = p;
                 tie = false;
-            } else if (hp == best_hp) {
+            } else if (hp == best_hp && nodes == best_nodes) {
                 tie = true;
             }
         }
@@ -2232,8 +2743,12 @@ void Sim::advance() {
 
     ++tick_;
 
-    tick_weather();
-    tick_events();
+    if (config_.prototype) {
+        tick_prototype_battlefield();
+    } else {
+        tick_weather();
+        tick_events();
+    }
     for (int p = 0; p < kPlayers; ++p) {
         if (hq_cooldown_[static_cast<std::size_t>(p)] > 0) --hq_cooldown_[static_cast<std::size_t>(p)];
     }
@@ -2251,6 +2766,20 @@ void Sim::advance() {
     for (int p = 0; p < kPlayers; ++p) tick_towers(p);
     for (int p = 0; p < kPlayers; ++p) tick_base(p);
     tick_nodes();
+    if (config_.prototype) {
+        for (int p = 0; p < kPlayers; ++p) {
+            auto& state = players_[static_cast<std::size_t>(p)];
+            if (state.eliminated) continue;
+            const int capacity = prototype_capacity(p);
+            state.prototype_resource = std::min(state.prototype_resource, capacity);
+            if (state.prototype_resource == capacity) {
+                state.prototype_resource_ticks = 0;
+            } else if (++state.prototype_resource_ticks >= prototype_regen_ticks(p)) {
+                ++state.prototype_resource;
+                state.prototype_resource_ticks = 0;
+            }
+        }
+    }
 
     const int first = tick_ % kPlayers;
     for (int i = 0; i < kPlayers; ++i) {
@@ -2281,7 +2810,7 @@ int Sim::enemy_units_within(int player, int x, int y, int radius) const {
     const int radius2 = radius * radius;
     int count = 0;
     for (int e = 0; e < kPlayers; ++e) {
-        if (e == player) continue;
+        if (!hostile(player, e)) continue;
         for (const auto& unit : players_[static_cast<std::size_t>(e)].units) {
             if (unit.hp <= 0) continue;
             if (dist2(unit.x, unit.y, x, y) <= radius2) ++count;

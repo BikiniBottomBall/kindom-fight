@@ -27,9 +27,21 @@ enum class PlayResult : std::uint8_t {
     UnknownCard,
     Locked,    // 总部支援还没解锁
     Cooldown,  // 总部支援冷却中
+    SquadDeployed,
+    SquadUnavailable,
+    NoVision,
+    TruceUnavailable,
 };
 
 [[nodiscard]] const char* to_string(PlayResult result);
+
+struct Barricade {
+    Point center;
+    int owner;
+    int until;
+    bool vertical;
+    std::array<Tile, kPrototypeWallTiles> previous{};
+};
 
 struct PlayerState {
     Alliance alliance = Alliance::Vanguard;
@@ -58,6 +70,10 @@ struct PlayerState {
     std::uint16_t tree_mask = 0;
     int preferred_unit = -1;  // 兵营默认训练的兵种（-1 = 用阵营默认）
     int tech_spent = 0;
+    int prototype_talent = 0;  // 0 未研究，1 重装枪阵，2 猎骑枪队
+    int build_ready_tick = 0;
+    int prototype_resource = 1;
+    int prototype_resource_ticks = 0;
 
     [[nodiscard]] int hand(int slot) const {
         if (slot < 0 || slot >= kHandSize) return -1;
@@ -148,7 +164,29 @@ public:
     // 手动修复：花钱把一座受损的自家建筑/塔补满（kind 0 = 建筑下标，1 = 塔 id）
     PlayResult repair(int player, int kind, int index);
     // 造塔（不走卡牌）：固定槽位 + 资源成本，位置规则和以前的塔卡完全一样
-    PlayResult build_tower(int player, int x, int y);
+    PlayResult build_tower(int player, int x, int y, TowerKind kind = TowerKind::Frontline);
+    PlayResult build_prototype_barracks(int player, int x, int y);
+    [[nodiscard]] Point prototype_tower_site(int player) const;
+    [[nodiscard]] int prototype_capacity(int player) const;
+    [[nodiscard]] bool prototype_tower_online(int player) const;
+    [[nodiscard]] bool prototype_barracks_online(int player) const;
+    [[nodiscard]] bool prototype_building_online(int player, BuildingType type) const;
+    [[nodiscard]] int prototype_resource(int player) const;
+    [[nodiscard]] int prototype_regen_ticks(int player) const;
+    [[nodiscard]] int prototype_weather_left() const;
+    [[nodiscard]] int prototype_card_id(int player, int slot) const;
+    [[nodiscard]] const Unit* prototype_squad(int player, int slot) const;
+    PlayResult order_prototype_squad(int player, int slot, SquadOrder order, int x, int y);
+    PlayResult build_prototype_support(int player, PrototypeBuild build, int x, int y);
+    PlayResult offer_prototype_truce(int player, int partner);
+    [[nodiscard]] int prototype_ally(int player) const;
+    [[nodiscard]] int prototype_truce_left(int player) const;
+    [[nodiscard]] bool hostile(int player, int other) const;
+    [[nodiscard]] bool prototype_visible(int player, int x, int y) const;
+    [[nodiscard]] const std::vector<Barricade>& prototype_walls() const { return prototype_walls_; }
+    [[nodiscard]] int opening_ticks() const {
+        return config_.prototype ? kPrototypeOpeningSeconds * kTickHz : kOpeningTicks;
+    }
     // 兵营：指定这个兵营训练什么兵 / 指定攻击区域
     PlayResult set_building_unit(int player, int index, int unit_type);
     PlayResult set_building_rally(int player, int index, int x, int y);
@@ -188,7 +226,8 @@ public:
     // 基地是否"裸露"：一座完工的塔都没有。塔现在只能靠塔卡建，开局就是裸露状态。
     [[nodiscard]] bool base_exposed(int p) const {
         for (const auto& tower : player(p).towers) {
-            if (tower.complete() && tower.hp > 0) return false;
+            if (tower.complete() && tower.hp > 0 &&
+                (!config_.prototype || tower.kind == TowerKind::Frontline)) return false;
         }
         return true;
     }
@@ -201,7 +240,7 @@ public:
 
 private:
     struct Target {
-        enum class Kind : std::uint8_t { Unit, Tower, Base, Building, Node };
+        enum class Kind : std::uint8_t { Unit, Tower, Base, Building, Node, TownCore };
         Kind kind = Kind::Base;
         int owner = 0;
         int index = 0;
@@ -230,6 +269,12 @@ private:
     [[nodiscard]] bool nav_passable(int col, int row) const;
     void follow_path(int p, Unit& unit, int speed, int target_x, int target_y);
     void tick_weather();
+    void tick_prototype_battlefield();
+    [[nodiscard]] bool own_prototype_vision(int player, int x, int y) const;
+    [[nodiscard]] bool can_place_barricade(const Barricade& wall) const;
+    [[nodiscard]] Barricade make_barricade(int player, int x, int y) const;
+    void restore_barricade(const Barricade& wall);
+    void invalidate_prototype_paths();
     void tick_events();
     [[nodiscard]] int range_percent() const;
     [[nodiscard]] int weather_speed_percent() const;
@@ -265,6 +310,9 @@ private:
     std::vector<ResourceNode> nodes_;
     Weather weather_ = Weather::Clear;
     int weather_until_ = 0;
+    std::vector<Barricade> prototype_walls_;
+    std::array<int, kPlayers> prototype_partners_{};
+    std::array<int, kPlayers> prototype_truce_until_{};
     std::array<int, kPlayers> hq_cooldown_{};
     int hq_calls_ = 0;
     RandomEvent event_ = RandomEvent::None;

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 编译并启动 RTS 服务端（Linux / WSL）。
 #
-#   ./tools/serve_wsl.sh [port] [easy|normal|hard]
+#   ./tools/serve_wsl.sh [port] [easy|normal|hard] [server flags...]
 #
 # 现在默认不用它了：2026-11-17 复核过，Windows 本机直接跑服务端没问题
 # （所谓 Device Guard 拦未签名 exe 的说法已经过时），demo.ps1 默认走本机。
@@ -36,4 +36,4 @@ else
 fi
 
 echo "[serve] 启动 0.0.0.0:${PORT}"
-exec "$BIN" --port "$PORT" --ai-level "$AI_LEVEL"
+exec "$BIN" --port "$PORT" --ai-level "$AI_LEVEL" "${@:3}"

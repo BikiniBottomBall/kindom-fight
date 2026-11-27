@@ -466,6 +466,12 @@ Tile Terrain::cell(int col, int row) const {
     return static_cast<Tile>(tiles_[static_cast<std::size_t>(index_of(col, row))]);
 }
 
+void Terrain::set_cell(int col, int row, Tile tile) {
+    if (col >= 0 && col < kCols && row >= 0 && row < kRows) {
+        tiles_[static_cast<std::size_t>(index_of(col, row))] = static_cast<std::uint8_t>(tile);
+    }
+}
+
 Tile Terrain::at(int x, int y) const {
     if (x < 0 || y < 0) return Tile::Rock;  // 界外当实心，挡单位也挡测试
     return cell(x / kTileSize, y / kTileSize);

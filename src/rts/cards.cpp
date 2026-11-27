@@ -252,9 +252,33 @@ const char* to_string(NodeKind kind) {
         case NodeKind::Energy:   return "energy";
         case NodeKind::Rich:     return "rich";
         case NodeKind::Town:     return "town";
+        case NodeKind::Outpost: return "outpost";
         case NodeKind::Count:    break;
     }
     return "unknown";
+}
+
+const CardDef& prototype_card_def(int id) {
+    static constexpr std::array<CardDef, kPrototypeCardCount - kCardCount> squads{{
+        {kPrototypeSpearCard, "长矛兵团", Alliance::Vanguard, CardKind::Unit, UnitType::Spear,
+         BuildingType::Barracks, kPrototypeSquadMembers, SpellKind::None, 0, 0, 0, 0, 0, 0, 0, 0},
+        {kPrototypeArcherCard, "弓兵团", Alliance::Vanguard, CardKind::Unit, UnitType::Archer,
+         BuildingType::Barracks, kPrototypeSquadMembers, SpellKind::None, 0, 0, 0, 0, 0, 0, 0, 0},
+        {kPrototypeShieldCard, "重装枪阵", Alliance::Vanguard, CardKind::Unit, UnitType::Shield,
+         BuildingType::Barracks, kPrototypeSquadMembers, SpellKind::None, 0, 0, 0, 0, 0, 0, 0, 0},
+        {kPrototypeRiderCard, "猎骑枪队", Alliance::Vanguard, CardKind::Unit, UnitType::Rider,
+         BuildingType::Barracks, kPrototypeSquadMembers, SpellKind::None, 0, 0, 0, 0, 0, 0, 0, 0},
+        {kPrototypeHeroCard, "先锋统帅", Alliance::Vanguard, CardKind::Unit, UnitType::Shield,
+         BuildingType::Lab, 1, SpellKind::Rally, 380, 0, 12 * kTickHz, 0, 0, 0, 0, 0},
+        {kPrototypeWallCard, "石墙封路", Alliance::Vanguard, CardKind::Spell, UnitType::Militia,
+         BuildingType::Lab, 0, SpellKind::Barricade, 130, 0, 0, 0, 0, 0, 0, 0},
+        {kPrototypeStormCard, "破障风暴", Alliance::Vanguard, CardKind::Spell, UnitType::Militia,
+         BuildingType::Lab, 0, SpellKind::Storm, 300, 0, 0, 0, 0, 0, 0, 0},
+    }};
+    if (id >= kCardCount && id < kPrototypeCardCount) {
+        return squads[static_cast<std::size_t>(id - kCardCount)];
+    }
+    return card_def(id);
 }
 
 const CardDef& card_def(int id) {

@@ -59,7 +59,19 @@ struct MatchConfig {
     // 15 是"占 1~2 个片区就能点一次"的量级。
     // 注意：这是**唯一**的一处定义，别再另开一个同名常量（以前就撞过一次）。
     int hq_cost_territory = 15;
+    bool prototype = false;
 };
+
+inline constexpr int kPrototypeOpeningSeconds = 20;
+inline constexpr int kPrototypeBuildCooldown = 12 * kTickHz;
+inline constexpr int kPrototypeResourceTicks = 4 * kTickHz;
+inline constexpr int kPrototypeOutpostRadius = 180;
+inline constexpr int kPrototypeVisionCell = 160;
+inline constexpr int kPrototypeWallTiles = 13;
+inline constexpr int kPrototypeWallTicks = 26 * kTickHz;
+inline constexpr int kPrototypeStormTicks = 24 * kTickHz;
+inline constexpr int kPrototypeTruceTicks = 35 * kTickHz;
+inline constexpr int kPrototypeTruceCooldown = 25 * kTickHz;
 
 inline constexpr int kBaseHp = 5200;
 inline constexpr int kTowerHp = 600;
@@ -132,6 +144,7 @@ enum class NodeKind : std::uint8_t {
     Energy,        // 能源井：能源
     Rich,          // 高资源片区：物资 + 能源，产量翻倍，占地一片
     Town,          // 城镇据点：原星球守军，固定工事 + 固定产出，打掉核心才能占
+    Outpost,       // 原型中立据点：持有时增加一点资源上限
     Count,
 };
 
@@ -146,6 +159,7 @@ struct ResourceNode {
     int capturer = -1;   // 正在占点的是谁
     int yield_ticks = 0;
     bool active = true;      // 高资源片区前 5 分钟是暗的，不能占
+    bool contested = false;  // 原型据点里同时有多家部队
     int surge_ticks = 0;     // 「矿脉爆发」事件期间产量翻倍
     // 城镇据点专用：中立核心 + 守军炮台
     int core_hp = 0;
@@ -237,6 +251,8 @@ enum class SpellKind : std::uint8_t {
     Frost,
     Rally,
     Clear,        // 开路：把一小块森林/岩石清成平地
+    Barricade,    // 原型：修起临时石墙
+    Storm,        // 原型：摧毁临时石墙、改变天气
     Count,
 };
 
@@ -314,13 +330,37 @@ struct CardDef {
 
 inline constexpr int kCardsPerAlliance = 10;
 inline constexpr int kCardCount = kCardsPerAlliance * kAllianceCount;
+inline constexpr int kPrototypeSpearCard = kCardCount;
+inline constexpr int kPrototypeArcherCard = kCardCount + 1;
+inline constexpr int kPrototypeShieldCard = kCardCount + 2;
+inline constexpr int kPrototypeRiderCard = kCardCount + 3;
+inline constexpr int kPrototypeHeroCard = kCardCount + 4;
+inline constexpr int kPrototypeWallCard = kCardCount + 5;
+inline constexpr int kPrototypeStormCard = kCardCount + 6;
+inline constexpr int kPrototypeCardCount = kCardCount + 7;
+inline constexpr int kPrototypeHeroSlot = 4;
+inline constexpr int kPrototypeWallSlot = 5;
+inline constexpr int kPrototypeStormSlot = 6;
+inline constexpr std::array<int, 7> kPrototypeCards{
+    kPrototypeSpearCard, kPrototypeArcherCard, 4, 30,
+    kPrototypeHeroCard, kPrototypeWallCard, kPrototypeStormCard};
+inline constexpr int kPrototypeSquadMembers = 4;
+
+[[nodiscard]] inline constexpr int prototype_card_cost(int id) {
+    return id == kPrototypeSpearCard || id == kPrototypeCards[2] ? 1 : 2;
+}
 
 [[nodiscard]] const CardDef& card_def(int id);
+[[nodiscard]] const CardDef& prototype_card_def(int id);
 [[nodiscard]] const char* card_name(int id);
 // 某个阵营的卡池（7 个 id）
 [[nodiscard]] const std::array<int, kCardsPerAlliance>& card_pool(Alliance alliance);
 
 // ---- 运行时对象 ----------------------------------------------------------
+
+enum class SquadOrder : std::uint8_t { Attack, Hold, Retreat };
+enum class PrototypeBuild : std::uint8_t { Tactics, Scout, Arrow, Frost };
+enum class TowerKind : std::uint8_t { Frontline, Arrow, Frost };
 
 struct Unit {
     int id = 0;
@@ -333,6 +373,11 @@ struct Unit {
     int cd = 0;
     int slow_ticks = 0;
     int buff_ticks = 0;
+    int barracks_id = 0;  // 训练它的兵营（0 = 不是兵营训练的）
+    int squad_slot = -1;
+    int squad_members = 1;
+    SquadOrder squad_order = SquadOrder::Hold;
+    int rooted_ticks = 0;
     int order_x = -1;   // 兵营指定的攻击区域（-1 = 没有）
     int order_y = -1;
     int stuck_ticks = 0;  // 连续走不动的 tick 数：用来触发绕行，避免卡在湖湾
@@ -375,6 +420,8 @@ struct Tower {
     int hp = 0;
     int max_hp = 0;
     int cd = 0;
+    TowerKind kind = TowerKind::Frontline;
+    int disabled_ticks = 0;
 };
 
 // 法术的表现层残影：只是一个"这里放了个技能"的事实，客户端自己决定怎么画。
@@ -452,7 +499,7 @@ inline constexpr int kFootprintTiles = 4;
 inline constexpr int kBaseClearance = 120;         // 新建筑离自家/别家基地的最小距离
 inline constexpr int kHqDamage = 900;
 inline constexpr int kHqRadius = 320;
-inline constexpr int kHqCooldownTicks = 20 * 20;  // 20 秒
+inline constexpr int kHqCooldownTicks = 35 * kTickHz;
 inline constexpr int kTerritoryPerNodeTicks = 60;   // 每 3 秒给 1 点领地（每个点）
 
 // ---- 高战略点与随机事件 ---------------------------------------------------

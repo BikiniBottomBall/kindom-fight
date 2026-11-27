@@ -1,6 +1,8 @@
 // RTS 内核单测：多资源经济、地形、4 人规则、确定性。
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -90,6 +92,315 @@ TEST(SimRequiresFourValidDecks) {
     CHECK(!bad.start(out_of_range, MatchConfig{}));
 }
 
+TEST(PrototypeCardsUseRefillingResourcesWithoutOccupyingCapacity) {
+    Sim sim;
+    MatchConfig config;
+    config.prototype = true;
+    CHECK(sim.start({}, config));
+    const Point base = sim.base_position(0);
+    const Point site = sim.prototype_tower_site(0);
+    const Point barracks = toward_center(sim, 0, 160);
+    CHECK_EQ(sim.prototype_resource(0), 1);
+    CHECK(sim.play_card(0, 1, base.x, base.y) == PlayResult::Locked);
+    CHECK(sim.play_card(0, 0, -1, base.y) == PlayResult::BadPlacement);
+    CHECK_EQ(sim.prototype_resource(0), 1);
+    CHECK(sim.play_card(0, 0, base.x, base.y) == PlayResult::Ok);
+    CHECK_EQ(sim.prototype_resource(0), 0);
+    CHECK(sim.play_card(0, 0, base.x, base.y) == PlayResult::SquadDeployed);
+    CHECK(sim.play_card(0, 2, base.x, base.y) == PlayResult::NotEnoughResources);
+    CHECK(sim.build_tower(0, site.x, site.y) == PlayResult::Ok);
+    CHECK(sim.upgrade(0, 0) == PlayResult::Locked);
+    while (sim.tick() < kPrototypeResourceTicks - 1) sim.advance();
+    CHECK_EQ(sim.prototype_resource(0), 0);
+    sim.advance();
+    CHECK_EQ(sim.prototype_resource(0), 1);
+    while (sim.tick() < kBuildTicks) sim.advance();
+    CHECK_EQ(sim.prototype_capacity(0), 2);
+    CHECK(sim.upgrade(0, 0) == PlayResult::Ok);
+    CHECK(sim.upgrade(0, 1) == PlayResult::Locked);
+    CHECK_EQ(sim.prototype_card_id(0, 0), kPrototypeSpearCard);
+    CHECK(sim.build_prototype_barracks(0, barracks.x, barracks.y) == PlayResult::Ok);
+    for (int tick = 0; tick < kBuildTicks; ++tick) sim.advance();
+    CHECK_EQ(sim.player(0).units.size(), 1u);
+    CHECK(sim.order_prototype_squad(0, 0, SquadOrder::Hold, kCenter.x, kCenter.y) == PlayResult::Ok);
+    while (sim.tick() < 90 * kTickHz && sim.prototype_resource(0) != 3) sim.advance();
+    CHECK_EQ(sim.prototype_capacity(0), 3);
+    CHECK_EQ(sim.prototype_resource(0), 3);
+    CHECK(sim.play_card(0, 1, base.x, base.y) == PlayResult::Ok);
+    CHECK_EQ(sim.prototype_resource(0), 1);
+    CHECK(sim.prototype_squad(0, 1) != nullptr);
+
+    // 一支兵团损耗至 0 才让这一栏回到牌库，科技进化用于下一次部署。
+    const Unit* deployed_spear = sim.prototype_squad(0, 0);
+    CHECK(deployed_spear != nullptr);
+    if (!deployed_spear) return;
+    Unit& spear = const_cast<Unit&>(*deployed_spear);
+    const int initial_id = spear.id;
+    spear.hp = 1;
+    CHECK(sim.play_card(0, 0, base.x, base.y) == PlayResult::SquadDeployed);
+    spear.hp = 0;
+    sim.advance();
+    CHECK(sim.prototype_squad(0, 0) == nullptr);
+    CHECK_EQ(sim.prototype_card_id(0, 0), kPrototypeShieldCard);
+    CHECK(sim.play_card(0, 0, base.x, base.y) == PlayResult::NotEnoughResources);
+    for (int tick = 0; tick < kPrototypeResourceTicks - 1 && sim.prototype_resource(0) < 2; ++tick) {
+        sim.advance();
+    }
+    CHECK_EQ(sim.prototype_resource(0), 2);
+    CHECK(sim.play_card(0, 0, base.x, base.y) == PlayResult::Ok);
+    const Unit* evolved = sim.prototype_squad(0, 0);
+    CHECK(evolved != nullptr && evolved->type == UnitType::Shield && evolved->id != initial_id);
+    CHECK(sim.prototype_squad(0, 1) != nullptr);
+
+    CHECK(sim.start({}, config));
+    CHECK_EQ(sim.prototype_resource(0), 1);
+    CHECK_EQ(sim.prototype_card_id(0, 0), kPrototypeSpearCard);
+    CHECK(sim.prototype_squad(0, 0) == nullptr);
+}
+
+TEST(PrototypeOutpostCanBeContestedAndRecaptured) {
+    Sim sim;
+    MatchConfig config;
+    config.prototype = true;
+    CHECK(sim.start({}, config, make_factions()));
+    CHECK_EQ(sim.nodes().size(), 1u);
+    const auto& outpost = sim.nodes().front();
+    CHECK(outpost.kind == NodeKind::Outpost);
+    CHECK_EQ(outpost.owner, -1);
+    auto& first = const_cast<PlayerState&>(sim.player(0)).units;
+    auto& second = const_cast<PlayerState&>(sim.player(1)).units;
+    Unit unit;
+    unit.x = unit.order_x = outpost.x;
+    unit.y = unit.order_y = outpost.y;
+    unit.hp = unit.max_hp = 5000;
+    first.push_back(unit);
+    while (sim.tick() < sim.opening_ticks() - 1) sim.advance();
+    CHECK_EQ(outpost.progress, 0);
+    for (int tick = 0; tick < kNodeCaptureTicks; ++tick) sim.advance();
+    CHECK_EQ(outpost.owner, 0);
+    CHECK_EQ(sim.prototype_capacity(0), 2);
+    CHECK(sim.upgrade(0, 0) == PlayResult::Locked);
+
+    unit.owner = 1;
+    second.push_back(unit);
+    for (int tick = 0; tick < kNodeCaptureTicks; ++tick) sim.advance();
+    CHECK(outpost.contested);
+    CHECK_EQ(outpost.progress, 0);
+    CHECK_EQ(outpost.owner, 0);
+
+    first.clear();
+    for (int tick = 0; tick < kNodeCaptureTicks; ++tick) sim.advance();
+    CHECK(!outpost.contested);
+    CHECK_EQ(outpost.owner, 1);
+    CHECK_EQ(sim.prototype_capacity(0), 1);
+    CHECK_EQ(sim.prototype_capacity(1), 2);
+    const Point site = sim.prototype_tower_site(1);
+    CHECK(sim.build_tower(1, site.x, site.y) == PlayResult::Ok);
+    for (int tick = 0; tick < kBuildTicks; ++tick) sim.advance();
+    CHECK_EQ(sim.prototype_capacity(1), 3);
+}
+
+TEST(PrototypeTroopsMarchAfterTwentySeconds) {
+    Sim sim;
+    MatchConfig config;
+    config.prototype = true;
+    auto factions = make_factions();
+    factions[0] = Alliance::Swarm;
+    CHECK(sim.start({}, config, factions));
+    CHECK_EQ(sim.opening_ticks(), 20 * kTickHz);
+    const Point base = sim.base_position(0);
+    CHECK(sim.play_card(0, 0, base.x, base.y) == PlayResult::Ok);
+    CHECK(sim.order_prototype_squad(0, 0, SquadOrder::Attack, kCenter.x, kCenter.y) == PlayResult::Ok);
+    CHECK(sim.order_prototype_squad(1, 0, SquadOrder::Hold, kCenter.x, kCenter.y) == PlayResult::SquadUnavailable);
+    while (sim.tick() < 18 * kTickHz) sim.advance();
+    const auto& units = sim.player(0).units;
+    CHECK(!units.empty());
+    if (units.empty()) return;
+    const Point before{units.front().x, units.front().y};
+    while (sim.tick() < sim.opening_ticks() - 1) sim.advance();
+    CHECK_EQ(units.front().x, before.x);
+    CHECK_EQ(units.front().y, before.y);
+    for (int tick = 0; tick < kTickHz; ++tick) sim.advance();
+    CHECK(units.front().x != before.x || units.front().y != before.y);
+    while (sim.tick() < 90 * kTickHz && sim.nodes().front().owner < 0) sim.advance();
+    CHECK_EQ(sim.nodes().front().owner, 0);
+    CHECK_EQ(sim.prototype_capacity(0), 2);
+    CHECK(sim.order_prototype_squad(0, 0, SquadOrder::Hold, kCenter.x, kCenter.y) == PlayResult::Ok);
+    CHECK(sim.prototype_squad(0, 0)->squad_order == SquadOrder::Hold);
+    CHECK(sim.order_prototype_squad(0, 0, SquadOrder::Retreat, 0, 0) == PlayResult::Ok);
+    CHECK_EQ(sim.prototype_squad(0, 0)->order_x, base.x);
+    CHECK_EQ(sim.prototype_squad(0, 0)->order_y, base.y);
+    while (sim.tick() < 140 * kTickHz && sim.prototype_squad(0, 0)->squad_order == SquadOrder::Retreat) {
+        sim.advance();
+    }
+    CHECK(sim.prototype_squad(0, 0)->squad_order == SquadOrder::Hold);
+}
+
+TEST(PrototypeTimeoutDoesNotRewardHigherStartingHealth) {
+    Sim sim;
+    MatchConfig config;
+    config.prototype = true;
+    config.match_seconds = 30;
+    auto factions = make_factions();
+    factions[0] = Alliance::Vanguard;
+    CHECK(sim.start({}, config, factions));
+    CHECK(sim.base_hp(0) > sim.base_hp(1));
+    while (sim.phase() == MatchPhase::Playing) sim.advance();
+    CHECK(sim.reason() == WinReason::TimeoutDraw);
+    CHECK_EQ(sim.winner(), -1);
+}
+
+TEST(PrototypeHeroBuffsSquadsAndFrostSilencesBothDefenders) {
+    Sim sim;
+    MatchConfig config;
+    config.prototype = true;
+    CHECK(sim.start({}, config, make_factions()));
+    const Point base = sim.base_position(0);
+    const Point site = sim.prototype_tower_site(0);
+    const Point lab = toward_center(sim, 0, 155);
+    CHECK(sim.play_card(0, kPrototypeHeroSlot, base.x, base.y) == PlayResult::Locked);
+    CHECK(sim.build_tower(0, site.x, site.y) == PlayResult::Ok);
+    CHECK(sim.play_card(0, 0, base.x, base.y) == PlayResult::Ok);
+    while (sim.tick() < kBuildTicks) sim.advance();
+    CHECK(sim.build_prototype_support(0, PrototypeBuild::Tactics, lab.x, lab.y) == PlayResult::Ok);
+    for (int i = 0; i < kBuildTicks; ++i) sim.advance();
+    CHECK(sim.prototype_building_online(0, BuildingType::Lab));
+    CHECK(sim.play_card(0, kPrototypeHeroSlot, base.x, base.y) == PlayResult::Ok);
+    if (!sim.prototype_squad(0, 0) || !sim.prototype_squad(0, kPrototypeHeroSlot)) {
+        CHECK(false);
+        return;
+    }
+    CHECK(sim.prototype_squad(0, 0)->buff_ticks > 0);
+    CHECK_EQ(sim.prototype_squad(0, kPrototypeHeroSlot)->squad_members, 1);
+
+    for (int i = 0; i < 2 * kPrototypeResourceTicks; ++i) sim.advance();
+    auto& opponent = const_cast<PlayerState&>(sim.player(1));
+    Unit defender;
+    defender.owner = 1;
+    defender.hp = defender.max_hp = 500;
+    defender.x = base.x + 70;
+    defender.y = base.y;
+    opponent.units.push_back(defender);
+    Tower tower;
+    tower.owner = 1;
+    tower.x = base.x + 110;
+    tower.y = base.y;
+    tower.hp = tower.max_hp = 450;
+    opponent.towers.push_back(tower);
+    CHECK(sim.play_card(0, 3, base.x, base.y) == PlayResult::Ok);
+    CHECK(sim.player(1).units.front().rooted_ticks > 0);
+    CHECK(sim.player(1).towers.front().disabled_ticks > 0);
+    const int own_hp = sim.prototype_squad(0, 0)->hp;
+    sim.advance();
+    CHECK_EQ(sim.prototype_squad(0, 0)->hp, own_hp);
+}
+
+TEST(PrototypeWallBlocksTerrainUntilStormRestoresIt) {
+    Sim sim;
+    MatchConfig config;
+    config.prototype = true;
+    auto factions = make_factions();
+    factions[1] = Alliance::Order;
+    CHECK(sim.start({}, config, factions));
+    const Point base = sim.base_position(0);
+    const Point site = sim.prototype_tower_site(0);
+    const Point lab = toward_center(sim, 0, 155);
+    CHECK(sim.build_tower(0, site.x, site.y) == PlayResult::Ok);
+    CHECK(sim.play_card(0, 0, base.x, base.y) == PlayResult::Ok);
+    while (sim.tick() < kBuildTicks) sim.advance();
+    CHECK(sim.build_prototype_support(0, PrototypeBuild::Tactics, lab.x, lab.y) == PlayResult::Ok);
+    for (int i = 0; i < kBuildTicks; ++i) sim.advance();
+    const Point target{kCenter.x + 10, kCenter.y + 10};
+    const Unit* deployed = sim.prototype_squad(0, 0);
+    CHECK(deployed != nullptr);
+    if (!deployed) return;
+    CHECK(sim.play_card(0, kPrototypeWallSlot, target.x, target.y) == PlayResult::NoVision);
+    auto& spear = const_cast<Unit&>(*deployed);
+    spear.x = spear.order_x = kCenter.x - 160;
+    spear.y = spear.order_y = target.y;
+    const Tile original = sim.terrain().at(target.x, target.y);
+    CHECK(sim.play_card(0, kPrototypeWallSlot, target.x, target.y) == PlayResult::Ok);
+    CHECK_EQ(sim.prototype_walls().size(), 1u);
+    CHECK(!sim.terrain().passable(target.x, target.y));
+    CHECK(sim.order_prototype_squad(0, 0, SquadOrder::Attack, kCenter.x + 160, target.y) == PlayResult::Ok);
+    sim.advance();
+    CHECK(std::any_of(spear.path.begin(), spear.path.end(), [&](const Point& waypoint) {
+        return std::abs(waypoint.y - target.y) > 120;
+    }) || std::abs(spear.y - target.y) > 120);
+    for (int i = 0; i < 2 * kPrototypeResourceTicks; ++i) sim.advance();
+    CHECK(sim.play_card(0, kPrototypeStormSlot, target.x, target.y) == PlayResult::Ok);
+    CHECK(sim.prototype_walls().empty());
+    CHECK(sim.terrain().at(target.x, target.y) == original);
+    CHECK(sim.weather() == Weather::Storm);
+    CHECK_EQ(sim.prototype_regen_ticks(0), 4 * kTickHz);
+    CHECK_EQ(sim.prototype_regen_ticks(1), 3 * kTickHz);
+    for (int i = 0; i < kPrototypeStormTicks; ++i) sim.advance();
+    CHECK(sim.weather() == Weather::Clear);
+}
+
+TEST(PrototypeTruceSharesVisionAndPreventsFriendlyFireUntilExpiry) {
+    Sim sim;
+    MatchConfig config;
+    config.prototype = true;
+    CHECK(sim.start({}, config, make_factions()));
+    const Point base = sim.base_position(0);
+    const Point ally_base = sim.base_position(3);
+    const Point other_base = sim.base_position(2);
+    CHECK(!sim.prototype_visible(0, ally_base.x, ally_base.y));
+    CHECK(sim.offer_prototype_truce(0, 3) == PlayResult::TruceUnavailable);
+    while (sim.tick() < sim.opening_ticks()) sim.advance();
+    CHECK(sim.offer_prototype_truce(0, 3) == PlayResult::Ok);
+    CHECK_EQ(sim.prototype_ally(3), 0);
+    CHECK(sim.prototype_visible(0, ally_base.x, ally_base.y));
+    CHECK(!sim.prototype_visible(0, other_base.x, other_base.y));
+    CHECK(sim.offer_prototype_truce(0, 2) == PlayResult::TruceUnavailable);
+    CHECK(sim.play_card(3, 0, ally_base.x, ally_base.y) == PlayResult::Ok);
+    const Unit* deployed = sim.prototype_squad(3, 0);
+    CHECK(deployed != nullptr);
+    if (!deployed) return;
+    const int hp = deployed->hp;
+    CHECK(sim.play_card(0, 2, ally_base.x, ally_base.y) == PlayResult::Ok);
+    CHECK_EQ(deployed->hp, hp);
+    for (int i = 0; i < kPrototypeTruceTicks; ++i) sim.advance();
+    CHECK_EQ(sim.prototype_ally(0), -1);
+    CHECK(sim.hostile(0, 3));
+    CHECK(!sim.prototype_visible(0, ally_base.x, ally_base.y));
+    CHECK(sim.play_card(0, 2, ally_base.x, ally_base.y) == PlayResult::NoVision);
+    CHECK(sim.play_card(0, 0, base.x, base.y) == PlayResult::Ok);
+}
+
+TEST(PrototypeScoutAndDefenseTowersHaveSeparateRoles) {
+    Sim sim;
+    MatchConfig config;
+    config.prototype = true;
+    CHECK(sim.start({}, config, make_factions()));
+    const Point base = sim.base_position(0);
+    const Point scout{base.x, base.y + 340};
+    const Point sight{base.x, base.y + 950};
+    CHECK(!sim.prototype_visible(0, sight.x, sight.y));
+    CHECK(sim.build_prototype_support(0, PrototypeBuild::Scout, scout.x, scout.y) == PlayResult::Ok);
+    CHECK(!sim.prototype_visible(0, sight.x, sight.y));
+    for (int i = 0; i < kBuildTicks; ++i) sim.advance();
+    CHECK(sim.prototype_visible(0, sight.x, sight.y));
+    const Point frost{base.x - 220, base.y};
+    CHECK(sim.build_prototype_support(0, PrototypeBuild::Frost, frost.x, frost.y) == PlayResult::Ok);
+    for (int i = 0; i < kBuildTicks; ++i) sim.advance();
+    CHECK(sim.build_prototype_support(0, PrototypeBuild::Arrow, base.x + 220, base.y) == PlayResult::Ok);
+    CHECK_EQ(sim.prototype_capacity(0), 1);
+    CHECK(sim.base_exposed(0));
+    CHECK_EQ(sim.player(0).towers.size(), 2u);
+    auto& enemies = const_cast<PlayerState&>(sim.player(1)).units;
+    Unit approaching;
+    approaching.owner = 1;
+    approaching.hp = approaching.max_hp = 500;
+    approaching.x = frost.x - 100;
+    approaching.y = frost.y;
+    enemies.push_back(approaching);
+    sim.advance();
+    CHECK(enemies.front().slow_ticks > 0);
+    CHECK(enemies.front().hp < approaching.hp);
+}
+
 TEST(StartingResourcesMatchDesign) {
     Sim sim;
     auto decks = make_decks();
@@ -143,7 +454,6 @@ TEST(UnitsOnlyInsideDeployRadius) {
     Sim sim;
     auto decks = make_decks();
     CHECK(sim.start(decks, MatchConfig{}));
-    const Point base = sim.base_position(0);
 
     CHECK(sim.play_card(0, 0, toward_center(sim, 0, 200).x, toward_center(sim, 0, 200).y) ==
           PlayResult::Ok);
@@ -428,10 +738,60 @@ TEST(BarracksCanSwitchUnitAndSetRally) {
     CHECK(sim.set_building_unit(0, 99, static_cast<int>(UnitType::Militia)) ==
           PlayResult::BadPlacement);
 
-    // 指定攻击区域
-    CHECK(sim.set_building_rally(0, index, kCenter.x, kCenter.y) == PlayResult::Ok);
-    CHECK_EQ(sim.player(0).buildings[static_cast<std::size_t>(index)].rally_x, kCenter.x);
+    const Point rally = toward_center(sim, 0, 360);
+    CHECK(sim.set_building_rally(0, index, rally.x, rally.y) == PlayResult::Ok);
+    CHECK_EQ(sim.player(0).buildings[static_cast<std::size_t>(index)].rally_x, rally.x);
     CHECK(sim.set_building_rally(0, index, -5, 0) == PlayResult::BadPlacement);
+
+    for (int i = 0; i < kBuildTicks + unit_stat(UnitType::Cannon).train_ticks + 2; ++i) {
+        sim.advance();
+    }
+    CHECK(!sim.player(0).units.empty());
+    if (sim.player(0).units.empty()) return;
+    const Unit& unit = sim.player(0).units.front();
+    CHECK_EQ(unit.order_x, rally.x);
+    CHECK_EQ(unit.order_y, rally.y);
+
+    const Point new_rally = sim.base_position(0);
+    CHECK(sim.set_building_rally(0, index, new_rally.x, new_rally.y) == PlayResult::Ok);
+    CHECK_EQ(unit.order_x, new_rally.x);
+    CHECK_EQ(unit.order_y, new_rally.y);
+}
+
+TEST(BarracksOrdersCaptureResourcesAndTowns) {
+    const int barracks = card_pool(kTestAlliance)[2];
+    Sim sim;
+    CHECK(sim.start(make_decks_with(barracks), MatchConfig{}, make_factions()));
+    const Point spot = toward_center(sim, 0, 160);
+    CHECK(sim.play_card(0, 0, spot.x, spot.y) == PlayResult::Ok);
+    CHECK(sim.set_building_unit(0, 0, static_cast<int>(UnitType::Cannon)) == PlayResult::Ok);
+
+    const ResourceNode* resource = nullptr;
+    const ResourceNode* town = nullptr;
+    const auto distance = [spot](const ResourceNode& node) {
+        const int dx = node.x - spot.x;
+        const int dy = node.y - spot.y;
+        return dx * dx + dy * dy;
+    };
+    for (const auto& node : sim.nodes()) {
+        if (node.kind == NodeKind::Town) {
+            if (town == nullptr || distance(node) < distance(*town)) town = &node;
+        } else if (node.active && (resource == nullptr || distance(node) < distance(*resource))) {
+            resource = &node;
+        }
+    }
+    CHECK(resource != nullptr && town != nullptr);
+    if (resource == nullptr || town == nullptr) return;
+    const int starting_territory = sim.resources(0).territory;
+    CHECK(sim.set_building_rally(0, 0, resource->x, resource->y) == PlayResult::Ok);
+    while (sim.tick() < kTickHz * 180 && resource->owner != 0) sim.advance();
+    CHECK_EQ(resource->owner, 0);
+    CHECK(sim.resources(0).territory > starting_territory);
+
+    CHECK(sim.set_building_rally(0, 0, town->x, town->y) == PlayResult::Ok);
+    while (sim.tick() < kTickHz * 330 && town->owner != 0) sim.advance();
+    CHECK_EQ(town->core_hp, 0);
+    CHECK_EQ(town->owner, 0);
 }
 TEST(UnitsMarchTowardEnemiesAndTakeTowerFire) {
     // 单位来自兵营训练：先造兵营，等它出兵，再看它会不会往前走

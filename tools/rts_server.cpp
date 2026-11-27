@@ -74,11 +74,12 @@ std::vector<int> ai_deck_for(Alliance alliance) {
 
 // 快速模式：把 30 分钟 / 25 分钟的节奏压成 3 分钟 / 60 秒，方便试玩和验收
 bool fast_mode = false;
+bool prototype_mode = false;
 
 void print_usage() {
     std::printf(
         "用法：kingdom_fight_server [--port N] [--timeout 秒] [--no-ai] [--fast]\n"
-        "                            [--ai-level easy|normal|hard]\n");
+        "                            [--prototype] [--ai-level easy|normal|hard]\n");
 }
 
 void send(wire::Msg msg, const std::string& payload, Client& client) {
@@ -90,8 +91,13 @@ void start_match(Session& session, Client& client, bool use_ai, Clock::time_poin
     static std::uint32_t match_counter = 0x1234567u;
     match_counter = match_counter * 1664525u + 1013904223u;
     MatchConfig config;
-    config.terrain_variant = static_cast<int>(match_counter % kTerrainVariants);
-    config.spawn_seed = match_counter * 2654435761u + 0x9E3779B9u;
+    config.prototype = prototype_mode;
+    if (prototype_mode) {
+        config.match_seconds = 6 * 60;  // 重开复用地图，便于比较开局。
+    } else {
+        config.terrain_variant = static_cast<int>(match_counter % kTerrainVariants);
+        config.spawn_seed = match_counter * 2654435761u + 0x9E3779B9u;
+    }
     if (fast_mode) {
         config.match_seconds = 180;
         config.hq_unlock_seconds = 60;
@@ -107,9 +113,11 @@ void start_match(Session& session, Client& client, bool use_ai, Clock::time_poin
     }
 
     std::array<std::vector<int>, kPlayers> decks;
-    decks[0] = session.player_deck;
-    for (int p = 1; p < kPlayers; ++p) {
-        decks[static_cast<std::size_t>(p)] = ai_deck_for(factions[static_cast<std::size_t>(p)]);
+    if (!prototype_mode) {
+        decks[0] = session.player_deck;
+        for (int p = 1; p < kPlayers; ++p) {
+            decks[static_cast<std::size_t>(p)] = ai_deck_for(factions[static_cast<std::size_t>(p)]);
+        }
     }
 
     if (!session.sim.start(decks, config, factions)) {
@@ -153,6 +161,8 @@ int main(int argc, char** argv) {
             use_ai = false;
         } else if (arg == "--fast") {
             fast_mode = true;
+        } else if (arg == "--prototype") {
+            prototype_mode = true;
         } else if (arg == "--ai-level" && i + 1 < argc) {
             // 以前这个参数没实现，未知参数又被静默忽略 —— demo.ps1 -AiLevel hard 其实是空转，
             // 一直在跑 Normal。现在真接上，并且写错值直接报错。
@@ -239,9 +249,10 @@ int main(int argc, char** argv) {
                     auto inserted = clients.emplace(handle, Client(std::move(connection)));
                     Client& client = inserted.first->second;
 
-                    send(wire::Msg::S2C_Welcome, wire::encode_welcome(0, kPlayers - 1, 1, kBuildStamp), client);
+                    send(wire::Msg::S2C_Welcome,
+                         wire::encode_welcome(0, kPlayers - 1, 1, kBuildStamp, prototype_mode), client);
     std::printf("[rts] build=%s\n", kBuildStamp);
-                    send(wire::Msg::S2C_CardPool, wire::encode_card_pool(), client);
+                    send(wire::Msg::S2C_CardPool, wire::encode_card_pool(prototype_mode), client);
                         send(wire::Msg::S2C_UnitTable, wire::encode_unit_table(), client);
                     std::printf("[rts] 客户端接入 (fd=%lld)\n", static_cast<long long>(handle));
                     std::fflush(stdout);
@@ -271,6 +282,8 @@ int main(int argc, char** argv) {
 
                 for (const Frame& frame : frames) {
                     const auto msg = static_cast<wire::Msg>(frame.cmd);
+                    if (prototype_mode && msg != wire::Msg::C2S_PrototypeStart &&
+                        owner_handle != event.handle) continue;
                     if (session.in_match && session.paused && msg != wire::Msg::C2S_SetPause &&
                         msg != wire::Msg::C2S_Deck && msg != wire::Msg::C2S_Rematch) {
                         send(wire::Msg::S2C_Error, wire::encode_error("match paused"), client);
@@ -278,6 +291,7 @@ int main(int argc, char** argv) {
                     }
                     switch (msg) {
                         case wire::Msg::C2S_Deck: {
+                            if (prototype_mode) break;
                             std::vector<int> deck;
                             Alliance alliance = Alliance::Vanguard;
                             int preferred_unit = -1;
@@ -300,6 +314,23 @@ int main(int argc, char** argv) {
                             std::printf("[rts] 开局：%d 人混战（玩家 %d 张卡 + 3 个 AI）\n",
                                         kPlayers, static_cast<int>(deck.size()));
                             std::fflush(stdout);
+                            break;
+                        }
+                        case wire::Msg::C2S_PrototypeStart: {
+                            if (!prototype_mode || frame.payload.size() != 1) break;
+                            const auto alliance = static_cast<std::uint8_t>(frame.payload[0]);
+                            if (alliance >= static_cast<std::uint8_t>(Alliance::Count)) {
+                                send(wire::Msg::S2C_Error, wire::encode_error("bad alliance"), client);
+                                break;
+                            }
+                            if (owner_handle != kInvalidSocket) {
+                                send(wire::Msg::S2C_Error, wire::encode_error("table busy, try later"), client);
+                                break;
+                            }
+                            session.player_alliance = static_cast<Alliance>(alliance);
+                            client.in_match = true;
+                            owner_handle = event.handle;
+                            start_match(session, client, use_ai, next_tick);
                             break;
                         }
                         case wire::Msg::C2S_SetPause: {
@@ -335,7 +366,7 @@ int main(int argc, char** argv) {
                             break;
                         }
                         case wire::Msg::C2S_Rematch: {
-                            if (session.player_deck.empty() || !client.in_match) break;
+                            if (!client.in_match || (!prototype_mode && session.player_deck.empty())) break;
                             start_match(session, client, use_ai, next_tick);
                             std::printf("[rts] 再来一局\n");
                             std::fflush(stdout);
@@ -379,6 +410,50 @@ int main(int argc, char** argv) {
                         send(wire::Msg::S2C_BuildTowerAck, wire::encode_hq_ack(result), client);
                         break;
                     }
+                    case wire::Msg::C2S_BuildBarracks: {
+                        int x = 0;
+                        int y = 0;
+                        if (frame.payload.size() != 4 || !wire::decode_hq(frame.payload, x, y)) {
+                            send(wire::Msg::S2C_Error, wire::encode_error("bad build barracks"), client);
+                            break;
+                        }
+                        const PlayResult result = session.sim.build_prototype_barracks(0, x, y);
+                        send(wire::Msg::S2C_BuildBarracksAck, wire::encode_hq_ack(result), client);
+                        break;
+                    }
+                    case wire::Msg::C2S_SquadOrder: {
+                        int x = 0;
+                        int y = 0;
+                        if (frame.payload.size() != 6 ||
+                            !wire::decode_hq(frame.payload.substr(2), x, y)) {
+                            send(wire::Msg::S2C_Error, wire::encode_error("bad squad order"), client);
+                            break;
+                        }
+                        const int slot = static_cast<std::uint8_t>(frame.payload[0]);
+                        const auto order = static_cast<SquadOrder>(static_cast<std::uint8_t>(frame.payload[1]));
+                        const PlayResult result = session.sim.order_prototype_squad(0, slot, order, x, y);
+                        send(wire::Msg::S2C_SquadOrderAck, wire::encode_hq_ack(result), client);
+                        break;
+                    }
+                    case wire::Msg::C2S_PrototypeBuild: {
+                        int x = 0;
+                        int y = 0;
+                        if (frame.payload.size() != 5 || !wire::decode_hq(frame.payload.substr(1), x, y)) {
+                            send(wire::Msg::S2C_Error, wire::encode_error("bad support build"), client);
+                            break;
+                        }
+                        const auto build = static_cast<PrototypeBuild>(static_cast<std::uint8_t>(frame.payload[0]));
+                        const PlayResult result = session.sim.build_prototype_support(0, build, x, y);
+                        send(wire::Msg::S2C_PrototypeBuildAck, wire::encode_hq_ack(result), client);
+                        break;
+                    }
+                    case wire::Msg::C2S_PrototypeTruce: {
+                        if (frame.payload.size() != 1) break;
+                        const int partner = static_cast<std::uint8_t>(frame.payload[0]);
+                        const PlayResult result = session.sim.offer_prototype_truce(0, partner);
+                        send(wire::Msg::S2C_PrototypeTruceAck, wire::encode_hq_ack(result), client);
+                        break;
+                    }
                     case wire::Msg::C2S_Discard: {
                         if (frame.payload.size() < 1) {
                             send(wire::Msg::S2C_Error, wire::encode_error("bad discard"), client);
@@ -411,7 +486,9 @@ int main(int argc, char** argv) {
                         const PlayResult result = session.sim.upgrade(0, upgrade_id);
                         send(wire::Msg::S2C_UpgradeAck,
                              wire::encode_upgrade_ack(
-                                 upgrade_id, session.sim.tree_taken(0, upgrade_id) ? 1 : 0, result),
+                                  upgrade_id, (prototype_mode
+                                      ? session.sim.player(0).prototype_talent == upgrade_id + 1
+                                      : session.sim.tree_taken(0, upgrade_id)) ? 1 : 0, result),
                              client);
                         if (result == PlayResult::Ok) {
                             std::printf("[rts] 点亮成长树节点 %d\n", upgrade_id);
