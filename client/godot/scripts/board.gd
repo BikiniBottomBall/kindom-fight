@@ -8,6 +8,7 @@
 extends Node2D
 
 const Art = preload("res://scripts/art.gd")
+const SnapshotParser = preload("res://scripts/snapshot_parser.gd")
 
 signal play_requested(world_pos: Vector2)
 
@@ -44,6 +45,9 @@ const BUILDING_NAMES := ["depot", "reactor", "barracks", "lab", "tower", "worksh
 
 var snapshot: Dictionary = {}
 var my_player := 0
+var selected_squad_slot := -1
+var placement_support_kind := -1
+const SQUAD_FORMATION := [Vector2(-19, -17), Vector2(19, -17), Vector2(-19, 17), Vector2(19, 17)]
 var selected_kind := -1  # 0 = 单位/建筑（只能放基地周围），1 = 法术（随便放）
 var placement_active := false
 var font: Font
@@ -286,6 +290,23 @@ func placement_ok_at(point: Vector2) -> bool:
 	if cols <= 0 or rows <= 0:
 		return false
 	var is_tower := placement_building == 4
+	if snapshot.has("prototype") and placement_support_kind >= 0:
+		var base: Vector2 = bases[my_player]
+		var site: Vector2 = snapshot.prototype.site
+		var in_range := point.distance_squared_to(base) <= PLACE_RADIUS * PLACE_RADIUS
+		if placement_support_kind == 1 and not in_range:
+			for unit in snapshot.get("units", []):
+				if int(unit.owner) == my_player and point.distance_squared_to(Vector2(unit.x, unit.y)) <= 270.0 * 270.0:
+					in_range = true
+					break
+		return (in_range and point.distance_squared_to(site) >= 120.0 * 120.0 and
+			_building_ok_at(point, false, false))
+	if snapshot.has("prototype") and placement_building == 2:
+		var site: Vector2 = snapshot.prototype.site
+		var base: Vector2 = bases[my_player]
+		return point.distance_squared_to(site) >= 120.0 * 120.0 \
+			and point.distance_squared_to(base) <= PLACE_RADIUS * PLACE_RADIUS \
+			and _building_ok_at(point, false, false)
 	return _building_ok_at(point, is_tower, is_tower)
 
 
@@ -316,6 +337,10 @@ func _block_of_structure(point: Vector2) -> Rect2i:
 
 func _building_ok_at(point: Vector2, needs_territory: bool, check_cap: bool) -> bool:
 	var origin := footprint_origin(point)
+	var world_footprint := Rect2(Vector2(origin) * TILE, Vector2.ONE * FOOTPRINT_TILES * TILE)
+	for wall in snapshot.get("prototype", {}).get("walls", []):
+		if _wall_rect(wall.center, wall.vertical).intersects(world_footprint):
+			return false
 	# 1) 16 格地形都得能建
 	for dr in FOOTPRINT_TILES:
 		for dc in FOOTPRINT_TILES:
@@ -445,10 +470,9 @@ func _unhandled_input(event: InputEvent) -> void:
 			_dragging = mb.pressed
 			get_viewport().set_input_as_handled()
 			return
-		if mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
-			if placement_active:
-				play_requested.emit(screen_to_world(mb.position))
-				get_viewport().set_input_as_handled()
+		if mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT and _view_rect.has_point(mb.position):
+			play_requested.emit(screen_to_world(mb.position))
+			get_viewport().set_input_as_handled()
 	elif event is InputEventMouseMotion and _dragging:
 		var mm := event as InputEventMouseMotion
 		_center -= mm.relative / _scale
@@ -469,7 +493,14 @@ func _draw() -> void:
 		shake_offset = Vector2(sin(seconds * 47.0) * amp, cos(seconds * 39.0) * amp)
 	draw_set_transform(_offset + shake_offset, 0.0, Vector2(_scale, _scale))
 	_draw_terrain()
+	_draw_prototype_fog()
 	_draw_nodes()
+	if snapshot.has("prototype"):
+		var site: Vector2 = snapshot.prototype.site
+		draw_circle(site, 52.0, Color(1.0, 0.76, 0.38, 0.16))
+		draw_arc(site, 52.0, 0.0, TAU, 32, Color(1.0, 0.76, 0.38, 0.9), 3.0, true)
+		_draw_prototype_walls()
+	_draw_rally_orders()
 	_draw_placement()
 	_draw_bases()
 	_draw_towers()
@@ -482,6 +513,8 @@ func _draw() -> void:
 	var day_phase := int(snapshot.get("day_phase", 0))
 	if day_phase >= 55:
 		draw_rect(Rect2(0, 0, FIELD_W, FIELD_H), Color(0.04, 0.07, 0.18, 0.30), true)
+	if int(snapshot.get("prototype", {}).get("storm_left", 0)) > 0:
+		draw_rect(Rect2(0, 0, FIELD_W, FIELD_H), Color(0.24, 0.40, 0.72, 0.14), true)
 
 
 	# 镜头放大后，世界会画到 HUD 底下。
@@ -591,6 +624,15 @@ func _draw_placement() -> void:
 			3: color = Color("#6fd4ff")
 			4: color = Color("#f0c05a")
 			5: color = Color("#c9a227")
+			6:
+				var base: Vector2 = bases[my_player]
+				var offset := hover - base
+				var center := (hover / TILE).floor() * TILE + Vector2.ONE * TILE * 0.5
+				var wall := _wall_rect(center, absf(offset.x) >= absf(offset.y))
+				draw_rect(wall, Color("#8889a588"))
+				draw_rect(wall, Color("#b4bed9"), false, 3.0)
+				return
+			7: color = Color("#9dbeff")
 		_draw_area_tiles(hover, spell_radius, color, true)
 		draw_arc(hover, spell_radius, 0.0, TAU, 64, Color(color.r, color.g, color.b, 0.8), 2.0, true)
 		return
@@ -598,7 +640,7 @@ func _draw_placement() -> void:
 	# 建筑（CardKind.Building = 2）：固定 4×4 格方块，整块同色（绿=能放 / 红=不能放）
 	if selected_kind == 2:
 		var origin := footprint_origin(hover)
-		var ok := _building_ok_at(hover, placement_building == 4, placement_building == 4)
+		var ok := placement_ok_at(hover)
 		var fill := Color("#67e08a") if ok else Color("#ff6b6b")
 		for dr in FOOTPRINT_TILES:
 			for dc in FOOTPRINT_TILES:
@@ -610,8 +652,13 @@ func _draw_placement() -> void:
 			FOOTPRINT_TILES * TILE, FOOTPRINT_TILES * TILE),
 			Color(fill.r, fill.g, fill.b, 0.9), false, 2.0)
 		if placement_building == 4:  # 防御塔：额外画射程
-			draw_circle(hover, TOWER_RANGE, Color(0.45, 0.85, 1.0, 0.07))
-			draw_arc(hover, TOWER_RANGE, 0.0, TAU, 64, Color(0.45, 0.85, 1.0, 0.55), 2.0, true)
+			var reach := TOWER_RANGE
+			if placement_support_kind == 2:
+				reach += 55.0
+			elif placement_support_kind == 3:
+				reach -= 35.0
+			draw_circle(hover, reach, Color(0.45, 0.85, 1.0, 0.07))
+			draw_arc(hover, reach, 0.0, TAU, 64, Color(0.45, 0.85, 1.0, 0.55), 2.0, true)
 		return
 
 	# 单位：显示基地可投放半径
@@ -651,6 +698,39 @@ func _draw_area_tiles(center: Vector2, radius: float, color: Color, area_only: b
 			draw_rect(Rect2(col * TILE, row * TILE, TILE - 1, TILE - 1),
 				Color(fill.r, fill.g, fill.b, alpha + 0.25), false, 1.0)
 
+func _draw_prototype_fog() -> void:
+	var mask: PackedByteArray = snapshot.get("prototype", {}).get("vision", PackedByteArray())
+	var width := SnapshotParser.VISION_COLS
+	var height := SnapshotParser.VISION_ROWS
+	var cell := SnapshotParser.VISION_CELL
+	if mask.size() != width * height:
+		return
+	for row in height:
+		var start := -1
+		for col in width + 1:
+			var hidden := col < width and mask[row * width + col] == 0
+			if hidden and start < 0:
+				start = col
+			elif not hidden and start >= 0:
+				draw_rect(Rect2(start * cell, row * cell, (col - start) * cell, cell), Color("#131a2fcf"))
+				start = -1
+
+
+func _wall_rect(center: Vector2, vertical: bool) -> Rect2:
+	var size := Vector2(TILE, TILE * 13.0) if vertical else Vector2(TILE * 13.0, TILE)
+	return Rect2(center - size * 0.5, size)
+
+
+func _draw_prototype_walls() -> void:
+	for wall in snapshot.prototype.walls:
+		var rect := _wall_rect(wall.center, wall.vertical)
+		draw_rect(rect, Color("#686c8a"))
+		draw_rect(rect, PLAYER_COLORS[int(wall.owner)], false, 3.0)
+		for segment in 13:
+			var offset := Vector2(0, segment * TILE) if wall.vertical else Vector2(segment * TILE, 0)
+			draw_rect(Rect2(rect.position + offset, Vector2.ONE * (TILE - 2.0)), Color("#abb0c7"), false, 1.0)
+
+
 func _draw_nodes() -> void:
 	var nodes: Array = snapshot.get("nodes", [])
 	for node in nodes:
@@ -659,6 +739,7 @@ func _draw_nodes() -> void:
 		var active := (flags & 1) != 0
 		var surging := (flags & 2) != 0
 		var kind := int(node.kind)
+		var outpost := kind == SnapshotParser.OUTPOST_KIND
 		var zone_radius := float(node.get("radius", 160))
 		var owner := int(node.get("owner", -1))
 		var color := Color("#f0b45a")
@@ -667,6 +748,7 @@ func _draw_nodes() -> void:
 			1: color = Color("#5eead4")   # 能源井片区
 			2: color = Color("#ffd166")   # 高资源片区
 			3: color = Color("#c9a8ff")   # 城镇据点
+			SnapshotParser.OUTPOST_KIND: color = Color("#ffe199")
 		if not active:
 			color = color.darkened(0.55)
 
@@ -680,11 +762,22 @@ func _draw_nodes() -> void:
 			var label_size := int(15.0 / maxf(_scale, 0.05))
 			draw_string(ThemeDB.fallback_font, pos + Vector2(-zone_radius * 0.5, zone_radius + label_size * 1.4),
 				label, HORIZONTAL_ALIGNMENT_LEFT, -1, label_size, Color(color.r, color.g, color.b, 0.9))
+		if outpost:
+			var label_size := int(17.0 / maxf(_scale, 0.05))
+			var label := "据点争夺中" if (flags & 4) != 0 else "中立据点  上限 +1"
+			var text_width := maxf(zone_radius * 2.0, label_size * 10.0)
+			draw_string(ThemeDB.fallback_font, pos + Vector2(-text_width * 0.5, -zone_radius - 20.0),
+				label, HORIZONTAL_ALIGNMENT_CENTER, text_width, label_size, outline)
 
 		# 中心图标
 		var icon_radius := 30.0 if kind >= 2 else 22.0
 		var node_name: String = ["materiel", "energy", "rich", "town"][kind] if kind >= 0 and kind < 4 else "materiel"
-		if _node_art.has(node_name):
+		if outpost:
+			var point := 36.0
+			draw_colored_polygon(PackedVector2Array([
+				pos + Vector2(0, -point), pos + Vector2(point, 0),
+				pos + Vector2(0, point), pos + Vector2(-point, 0)]), outline)
+		elif _node_art.has(node_name):
 			var ntex: Texture2D = _node_art[node_name]
 			var tint: Color = Color.WHITE if active else Color(1, 1, 1, 0.35)
 			draw_texture_rect(ntex, Rect2(pos - Vector2(26, 26), Vector2(52, 52)), false, tint)
@@ -731,6 +824,19 @@ func _draw_nodes() -> void:
 		if surging:
 			draw_arc(pos, zone_radius + 20.0, 0.0, TAU, 40, Color(1.0, 0.88, 0.35, 0.9), 3.0)
 
+func _draw_rally_orders() -> void:
+	var color := Color(0.65, 0.86, 1.0, 0.8)
+	var width := 2.0 / _scale
+	for building in snapshot.get("buildings", []):
+		if int(building.owner) != my_player or int(building.rally_x) < 0:
+			continue
+		var origin := Vector2(building.x, building.y)
+		var target := Vector2(building.rally_x, building.rally_y)
+		draw_dashed_line(origin, target, color, width, 12.0 / _scale, true, true)
+		draw_arc(target, 10.0 / _scale, 0.0, TAU, 24, color, width, true)
+		draw_circle(target, 3.0 / _scale, color)
+
+
 func _draw_bases() -> void:
 	if bases.size() < 4:
 		return
@@ -772,6 +878,7 @@ func _draw_towers() -> void:
 			continue
 
 		var progress := int(tower.get("progress", 100))
+		var kind := int(tower.get("kind", 0))
 		draw_rect(Rect2(pos.x - 18, pos.y - 18, 36, 36), color.darkened(0.35), true)
 		draw_rect(Rect2(pos.x - 18, pos.y - 18, 36, 36), color, false, 2.0)
 		if progress < 100:
@@ -780,8 +887,16 @@ func _draw_towers() -> void:
 			_draw_hp_bar(Vector2(pos.x - 30, pos.y - 34), 60.0, progress, 100,
 				Color(0.55, 0.85, 1.0))
 		else:
-			draw_circle(pos, 10.0, color.lightened(0.4))
+			var roof := color.lightened(0.4)
+			if kind == 1:
+				roof = Color("#eeb067")
+			elif kind == 2:
+				roof = Color("#9ee5ff")
+			draw_circle(pos, 10.0, roof)
 			_draw_hp_bar(Vector2(pos.x - 30, pos.y - 38), 60.0, tower.hp, tower.max_hp, color)
+		if int(tower.get("disabled", 0)) > 0:
+			draw_circle(pos, 27.0, Color(0.64, 0.88, 1.0, 0.32))
+			draw_arc(pos, 27.0, 0.0, TAU, 24, Color("#a6e4ff"), 3.0)
 
 
 func _draw_buildings() -> void:
@@ -820,6 +935,7 @@ func _draw_buildings() -> void:
 
 func _draw_units() -> void:
 	var units: Array = snapshot.get("units", [])
+	var squads: Dictionary = snapshot.get("prototype", {}).get("squads", {})
 	# 上一帧的位置：用来在两个快照之间做线性插值（60fps 平滑，而不是 20 次/秒的跳格）
 	var previous := {}
 	for old in _prev_units:
@@ -837,6 +953,9 @@ func _draw_units() -> void:
 		var radius: float = UNIT_RADIUS[type_index]
 		var color: Color = PLAYER_COLORS[owner] if owner < 4 else Color.WHITE
 		var art_name: String = UNIT_NAMES[type_index]
+		if squads.has(key):
+			_draw_squad(unit, squads[key], pos, color, art_name)
+			continue
 		if _unit_art.has(art_name):
 			var tex: Texture2D = _unit_art[art_name]
 			draw_texture_rect(tex, Rect2(pos - Vector2(20, 20), Vector2(40, 40)), false)
@@ -883,6 +1002,29 @@ func _draw_units() -> void:
 			_draw_hp_bar(Vector2(pos.x - 16, pos.y - radius - 12), 32.0, unit.hp, unit.max, color)
 
 
+func _draw_squad(unit: Dictionary, squad: Dictionary, pos: Vector2, color: Color, art_name: String) -> void:
+	var selected := int(unit.owner) == my_player and int(squad.slot) == selected_squad_slot
+	draw_circle(pos, 51.0, Color(color.r, color.g, color.b, 0.25))
+	draw_arc(pos, 51.0, 0.0, TAU, 32, color, 4.0 if selected else 2.0, true)
+	if selected and pos.distance_to(squad.target) > 80.0:
+		draw_dashed_line(pos, squad.target, color, 3.0, 16.0)
+		draw_arc(squad.target, 21.0, 0.0, TAU, 20, color, 3.0)
+	var tex := _unit_art.get(art_name) as Texture2D
+	var total := clampi(int(squad.members), 1, SQUAD_FORMATION.size())
+	var members := clampi(ceili(float(unit.hp) * total / maxf(1.0, float(unit.max))), 0, total)
+	for i in members:
+		var member_pos: Vector2 = pos if total == 1 else pos + SQUAD_FORMATION[i]
+		if tex != null:
+			draw_texture_rect(tex, Rect2(member_pos - Vector2(17, 17), Vector2(34, 34)), false)
+		else:
+			draw_circle(member_pos, 13.0, color)
+	if total == 1 or (int(unit.flags) & 2) != 0:
+		draw_arc(pos, 58.0, 0.0, TAU, 32, Color("#ffda7e"), 3.0, true)
+	if (int(unit.flags) & 5) != 0:
+		draw_arc(pos, 56.0, 0.0, TAU, 32, Color("#9fe9ff"), 3.0, true)
+	_draw_hp_bar(pos + Vector2(-47, -57), 94.0, unit.hp, unit.max, color)
+
+
 func _draw_effects() -> void:
 	var effects: Array = snapshot.get("effects", [])
 	for effect in effects:
@@ -892,6 +1034,7 @@ func _draw_effects() -> void:
 			2: color = Color(0.4, 1.0, 0.5)
 			3: color = Color(0.45, 0.85, 1.0)
 			4: color = Color(1.0, 0.9, 0.35)
+			7: color = Color("#9dbeff")
 			_: color = Color(1, 1, 1)
 		var alpha := float(effect.ttl) / 12.0
 		var pos := Vector2(effect.x, effect.y)

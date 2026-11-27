@@ -35,6 +35,15 @@ const S2C_SET_RALLY_ACK := 128
 const S2C_UNIT_TABLE := 129
 const C2S_SET_PAUSE := 130
 const S2C_PAUSE_STATE := 131
+const C2S_PROTOTYPE_START := 132
+const C2S_BUILD_BARRACKS := 133
+const S2C_BUILD_BARRACKS_ACK := 134
+const C2S_SQUAD_ORDER := 135
+const S2C_SQUAD_ORDER_ACK := 136
+const C2S_PROTOTYPE_BUILD := 137
+const S2C_PROTOTYPE_BUILD_ACK := 138
+const C2S_PROTOTYPE_TRUCE := 139
+const S2C_PROTOTYPE_TRUCE_ACK := 140
 const UPGRADE_NAMES := ["小兵血量", "小兵攻击", "训练速度", "卡牌折扣"]
 const UPGRADE_EFFECTS := ["每级 +12% 生命", "每级 +10% 攻击", "每级 +15% 训练速度", "每级 -8% 卡牌费用"]
 const S2C_WELCOME := 101
@@ -119,6 +128,7 @@ const HAND_PEEK := 72.0          # 鼠标不在附近时只露出的高度
 const HAND_LEFT := 530.0
 const HAND_SPAN := 3.0 * 136.0 + 132.0
 const GrowthPageScript = preload("res://scripts/growth_page.gd")
+const PrototypePanelScript = preload("res://scripts/prototype_panel.gd")
 const ArtScript = preload("res://scripts/art.gd")
 const AudioScript = preload("res://scripts/audio.gd")
 var hand_signature := ""
@@ -154,6 +164,8 @@ var show_deck_on_start := false
 var status_label: Label
 var timer_label: Label
 var hint_label: Label
+var opening_label: Label
+var opening_complete := false
 var toast_label: Label
 var deck_panel: Control
 var deck_subtitle: Label
@@ -169,6 +181,13 @@ var result_bases: Label
 var rematch_button: Button
 var change_deck_button: Button
 var resource_labels: Array = []
+var resource_icons: Array = []
+var prototype_mode := false
+var prototype_panel: Control
+var prototype_squad_slot := -1
+var prototype_order := 0
+var prototype_support_kind := -1
+var placing_barracks := false
 var base_max_hp := []          # 每家的基地满血（先锋军团更高）
 var alliances := [0, 0, 0, 0]  # 本局四家的联盟
 var my_alliance := 0
@@ -190,6 +209,7 @@ var pause_panel: Control
 var hover_label: Label
 var menu_status: Label
 var menu_card_preview: Label
+var menu_legend: Label
 var menu_faction_buttons: Array = []
 
 
@@ -267,12 +287,27 @@ func _wait_until(condition: Callable, timeout: float) -> bool:
 	return false
 
 
+func _uitest_click_map(point: Vector2) -> void:
+	var click := InputEventMouseButton.new()
+	click.button_index = MOUSE_BUTTON_LEFT
+	click.pressed = true
+	click.position = board.world_to_screen(point)
+	click.global_position = click.position
+	get_viewport().push_input(click, true)
+	click.pressed = false
+	get_viewport().push_input(click, true)
+
+
 func _run_uitest() -> void:
 	print("[uitest] 等待卡池…")
 	var ok: bool = await _wait_until(func(): return not cards.is_empty(), 15.0)
 	print("[uitest] 卡池=%s 张数=%d 开始页可见=%s" % [str(ok), cards.size(), str(menu_panel.visible)])
 	if not ok:
 		get_tree().quit(1)
+		return
+
+	if prototype_mode:
+		await _run_prototype_uitest()
 		return
 
 	_on_menu_start()
@@ -313,7 +348,7 @@ func _run_uitest() -> void:
 	await get_tree().create_timer(1.5).timeout
 	_on_hand_slot_pressed(0)
 	var base: Vector2 = board.bases[my_player]
-	board.play_requested.emit(base + Vector2(120, 120))
+	_uitest_click_map(base + Vector2(120, 120))
 	await get_tree().create_timer(1.5).timeout
 	print("[uitest] 出牌回执=%d（0 = 服务端接受）" % last_ack_result)
 	var train_unit := -1
@@ -349,6 +384,18 @@ func _run_uitest() -> void:
 		return
 	print("[uitest] ESC 暂停期间 tick=%d，继续后 tick=%d" % [paused_tick, snapshot["tick"]])
 
+	_uitest_click_map(base + Vector2(120, 120))
+	if not await _wait_until(func(): return structure_panel.visible, 2.0):
+		push_error("[uitest] 点击兵营没有打开详情")
+		get_tree().quit(1)
+		return
+	structure_panel.capture_requested.emit(0)
+	if not await _wait_until(func(): return int(_own_building(0).get("rally_x", -1)) >= 0, 2.0):
+		push_error("[uitest] 抢点目标没有写进兵营快照")
+		get_tree().quit(1)
+		return
+	print("[uitest] 兵营已收到抢点目标，备战指引=%s" % opening_label.text)
+
 	# 再连续出 6 张牌，确认整局能持续跑（不是只开个局）
 	var played := 0
 	for i in 6:
@@ -366,12 +413,7 @@ func _run_uitest() -> void:
 		_on_hand_slot_pressed(slot)
 		var base2: Vector2 = board.bases[0] if board.bases.size() > 0 else Vector2(400, 400)
 		var spot := base2 + Vector2(100 + (i % 3) * 60, 100 + (i % 2) * 60)
-		var screen2: Vector2 = board.world_to_screen(spot)
-		var ev2 := InputEventMouseButton.new()
-		ev2.button_index = MOUSE_BUTTON_LEFT
-		ev2.pressed = true
-		ev2.position = screen2
-		Input.parse_input_event(ev2)
+		_uitest_click_map(spot)
 		played += 1
 
 	await get_tree().create_timer(1.0).timeout
@@ -380,6 +422,131 @@ func _run_uitest() -> void:
 		int(snapshot.get("bases", [0])[0]),
 		board.snapshot.get("units", []).size()])
 	get_tree().quit(0 if match_active else 1)
+
+
+func _run_prototype_uitest() -> void:
+	_on_menu_start()
+	if not await _wait_until(func(): return match_active and snapshot.has("prototype"), 5.0):
+		push_error("[uitest] 原型对局未启动")
+		get_tree().quit(1)
+		return
+	var start: Dictionary = snapshot.prototype
+	if int(start.capacity) != 1 or int(start.resource) != 1 or int(start.opening_left) != 20 or hand_panel.visible:
+		push_error("[uitest] 原型开局状态错误")
+		get_tree().quit(1)
+		return
+	if snapshot.nodes.size() != 1 or int(snapshot.nodes[0].kind) != SnapshotParser.OUTPOST_KIND:
+		push_error("[uitest] 开局缺少可争夺的中立据点")
+		get_tree().quit(1)
+		return
+
+	var original_spear := int(snapshot.hand[0])
+	var base: Vector2 = board.bases[my_player]
+	var site: Vector2 = start.site
+	prototype_panel.tower_button.pressed.emit()
+	prototype_panel.card_buttons[0].pressed.emit()
+	_uitest_click_map(base)
+	if not await _wait_until(func(): return _prototype_squad_deployed(0) and int(snapshot.prototype.resource) == 0, 3.0):
+		push_error("[uitest] 兵团未部署或没有扣除当前资源")
+		get_tree().quit(1)
+		return
+	prototype_panel.card_buttons[0].pressed.emit()
+	prototype_panel.order_buttons[1].pressed.emit()
+	_uitest_click_map(site)
+	if not await _wait_until(func():
+		return snapshot.prototype.squads.values().any(func(squad: Dictionary) -> bool:
+			return (int(squad.owner) == my_player and int(squad.slot) == 0 and
+				int(squad.order) == 1 and (squad.target as Vector2).distance_to(site) < 3.0)), 3.0):
+		push_error("[uitest] 兵团未接到整队驻守指令")
+		get_tree().quit(1)
+		return
+
+	if not await _wait_until(func(): return not prototype_panel.talent_buttons[0].disabled, 15.0):
+		push_error("[uitest] 前线塔完工后未开放进化")
+		get_tree().quit(1)
+		return
+	prototype_panel.talent_buttons[0].pressed.emit()
+	if not await _wait_until(func(): return int(snapshot.prototype.talent) == 1, 3.0):
+		push_error("[uitest] 进化研究失败")
+		get_tree().quit(1)
+		return
+	if int(snapshot.hand[0]) != original_spear or not _prototype_squad_deployed(0):
+		push_error("[uitest] 进化不应替换在场的兵团")
+		get_tree().quit(1)
+		return
+
+	prototype_panel.barracks_button.pressed.emit()
+	_uitest_click_map(base + base.direction_to(site) * 155.0)
+	if not await _wait_until(func(): return not prototype_panel.card_buttons[1].disabled, 16.0):
+		push_error("[uitest] 兵营完工后未解锁弓兵团")
+		get_tree().quit(1)
+		return
+	prototype_panel.card_buttons[1].pressed.emit()
+	_uitest_click_map(base)
+	if not await _wait_until(func(): return _prototype_squad_deployed(1) and _prototype_squad_deployed(0), 3.0):
+		push_error("[uitest] 两张兵团牌应当能同时部署")
+		get_tree().quit(1)
+		return
+	print("[uitest] 兵团部署、整队下令、科技进化及第二支兵团部署通过")
+	if not await _run_prototype_tactics_uitest(base, site):
+		get_tree().quit(1)
+		return
+	await get_tree().create_timer(0.6).timeout
+	get_tree().quit.call_deferred(0)
+
+
+func _run_prototype_tactics_uitest(base: Vector2, site: Vector2) -> bool:
+	var ally := 3
+	var ally_base: Vector2 = board.bases[ally]
+	var vision_index := (floori(ally_base.y / SnapshotParser.VISION_CELL) * SnapshotParser.VISION_COLS +
+		floori(ally_base.x / SnapshotParser.VISION_CELL))
+	if int(snapshot.prototype.vision[vision_index]) != 0:
+		push_error("[uitest] 结盟前不应看清四号玩家基地")
+		return false
+	prototype_panel.truce_buttons[2].pressed.emit()
+	if not await _wait_until(func(): return (
+		int(snapshot.prototype.truces[my_player].partner) == ally and
+		int(snapshot.prototype.vision[vision_index]) == 1), 3.0):
+		push_error("[uitest] 盟约成立后未同步共享视野")
+		return false
+
+	var forward := base.direction_to(site)
+	prototype_panel.build_buttons[2].pressed.emit()
+	_uitest_click_map(base + Vector2(-forward.y, forward.x) * 165.0)
+	if not await _wait_until(func(): return not prototype_panel.card_buttons[4].disabled, 17.0):
+		push_error("[uitest] 战术所未解锁英雄")
+		return false
+	prototype_panel.card_buttons[4].pressed.emit()
+	_uitest_click_map(base)
+	if not await _wait_until(func(): return _prototype_squad_deployed(4), 3.0):
+		push_error("[uitest] 英雄入场失败")
+		return false
+	if not snapshot.units.any(func(unit: Dictionary) -> bool: return (
+		int(unit.owner) == my_player and int(unit.type) == 4 and (int(unit.flags) & 2) != 0)):
+		push_error("[uitest] 英雄入场后弓兵团未收到增益")
+		return false
+
+	var wall_point := base - forward * 265.0
+	if not await _wait_until(func(): return not prototype_panel.card_buttons[5].disabled, 10.0):
+		push_error("[uitest] 资源未恢复到封路门槛")
+		return false
+	prototype_panel.card_buttons[5].pressed.emit()
+	_uitest_click_map(wall_point)
+	if not await _wait_until(func(): return snapshot.prototype.walls.any(
+		func(wall: Dictionary) -> bool: return int(wall.owner) == my_player), 3.0):
+		push_error("[uitest] 石墙未同步到地图")
+		return false
+	if not await _wait_until(func(): return not prototype_panel.card_buttons[6].disabled, 10.0):
+		push_error("[uitest] 资源未恢复到风暴门槛")
+		return false
+	prototype_panel.card_buttons[6].pressed.emit()
+	_uitest_click_map(wall_point)
+	if not await _wait_until(func(): return (int(snapshot.prototype.storm_left) > 0 and
+		not snapshot.prototype.walls.any(func(wall: Dictionary) -> bool: return int(wall.owner) == my_player)), 3.0):
+		push_error("[uitest] 风暴未清除石墙或未同步天气")
+		return false
+	print("[uitest] 盟约共享视野、英雄增益、石墙和风暴反制通过")
+	return true
 
 
 # ---------------------------------------------------------------- 搭建
@@ -429,6 +596,7 @@ func _build_hud() -> void:
 		icon.size = Vector2(16, 16)
 		icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		add_child(icon)
+		resource_icons.append(icon)
 		hud_nodes.append(icon)
 		var label := _make_label("", 21, RES_COLORS[i])
 		label.position = Vector2(38 + i * 148, 786)
@@ -608,6 +776,15 @@ func _build_hud() -> void:
 	add_child(hint_label)
 	hud_nodes.append(hint_label)
 
+	opening_label = _make_label("", 20, Color(0.86, 0.93, 1.0))
+	opening_label.position = Vector2(28, 20)
+	opening_label.size = Vector2(1200, 30)
+	opening_label.add_theme_color_override("font_outline_color", Color("#0a0d14"))
+	opening_label.add_theme_constant_override("outline_size", 8)
+	opening_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(opening_label)
+	hud_nodes.append(opening_label)
+
 	toast_label = _make_label("", 22, Color(1.0, 0.55, 0.55))
 	toast_label.position = Vector2(560, 496)
 	toast_label.size = Vector2(480, 34)
@@ -615,10 +792,31 @@ func _build_hud() -> void:
 	add_child(toast_label)
 	hud_nodes.append(toast_label)
 
+	prototype_panel = PrototypePanelScript.new()
+	prototype_panel.position = Vector2(20, 785)
+	prototype_panel.barracks_requested.connect(_on_prototype_barracks)
+	prototype_panel.tower_requested.connect(_on_prototype_tower)
+	prototype_panel.talent_requested.connect(_on_upgrade_pressed)
+	prototype_panel.card_requested.connect(_on_hand_slot_pressed)
+	prototype_panel.order_requested.connect(_on_prototype_squad_order)
+	prototype_panel.support_requested.connect(_on_prototype_support)
+	prototype_panel.truce_requested.connect(_on_prototype_truce)
+	add_child(prototype_panel)
+
 func _set_hud_visible(value: bool) -> void:
 	for node in hud_nodes:
 		if is_instance_valid(node):
 			node.visible = value
+	prototype_panel.visible = value and prototype_mode
+	if not value:
+		_clear_prototype_squad_selection()
+		_set_prototype_support_kind(-1)
+	if value and prototype_mode:
+		for node in resource_icons + resource_labels + [
+			base_label, building_label, weather_label, status_label, hand_panel, deck_pile,
+			growth_button, repair_button, hq_button, tower_button,
+		]:
+			node.hide()
 	if not value and structure_panel != null:
 		structure_panel.visible = false
 		rally_mode = false
@@ -900,6 +1098,7 @@ func _on_disconnected() -> void:
 	match_active = false
 	pause_reply_timeout = 0.0
 	pause_panel.visible = false
+	opening_label.hide()
 	status_label.text = "连接断开"
 	print("[client] 连接断开")
 	# 关键：没连上服务端时画面本来就是空的（地图和卡表都来自服务端），
@@ -980,10 +1179,10 @@ func _build_menu() -> void:
 	quit.pressed.connect(_on_menu_quit)
 	menu_panel.add_child(quit)
 
-	var legend := _make_label(TERRAIN_LEGEND, 18, Color(0.72, 0.8, 0.92))
-	legend.position = Vector2(1052, 250)
-	legend.size = Vector2(520, 520)
-	menu_panel.add_child(legend)
+	menu_legend = _make_label(TERRAIN_LEGEND, 18, Color(0.72, 0.8, 0.92))
+	menu_legend.position = Vector2(1052, 250)
+	menu_legend.size = Vector2(520, 520)
+	menu_panel.add_child(menu_legend)
 
 	# 阵营选择：点哪个就在右边列出它的 7 张牌
 	menu_status = _make_label("正在连接服务端…", 18, Color(0.6, 0.68, 0.85))
@@ -1048,10 +1247,22 @@ func _build_structure_panel() -> void:
 	structure_panel = StructurePanelScript.new()
 	structure_panel.unit_chosen.connect(_on_unit_chosen)
 	structure_panel.rally_requested.connect(_on_rally_requested)
+	structure_panel.capture_requested.connect(_on_capture_requested)
 	structure_panel.closed.connect(func() -> void:
 		structure_panel.visible = false
 		rally_mode = false)
 	add_child(structure_panel)
+
+
+func _own_building(index: int) -> Dictionary:
+	var current := 0
+	for building in snapshot.get("buildings", []):
+		if int(building.owner) != my_player:
+			continue
+		if current == index:
+			return building
+		current += 1
+	return {}
 
 
 func _open_structure(target: Dictionary) -> void:
@@ -1060,13 +1271,9 @@ func _open_structure(target: Dictionary) -> void:
 	var kind := int(target.get("kind", 0))
 	var index := int(target.get("index", -1))
 	if kind == 0:
-		var own: Array = []
-		for b in snapshot.get("buildings", []):
-			if int(b.owner) == my_player:
-				own.append(b)
-		if index < 0 or index >= own.size():
-			return
-		structure_panel.show_building(own[index], index, unit_table)
+		var building := _own_building(index)
+		if not building.is_empty():
+			structure_panel.show_building(building, index, unit_table, prototype_mode)
 	else:
 		for t in snapshot.get("towers", []):
 			if int(t.get("id", -1)) == index:
@@ -1087,7 +1294,40 @@ func _on_rally_requested(building_index: int) -> void:
 	rally_index = building_index
 	rally_mode = true
 	structure_panel.visible = false
-	hint_label.text = "点地图指定这个兵营的攻击区域（出兵后先往那儿走）"
+	hint_label.text = "点地图设定进攻目标"
+
+
+func _on_capture_requested(building_index: int) -> void:
+	var building := _own_building(building_index)
+	if building.is_empty():
+		_show_toast("该兵营已经不在战场上")
+		return
+	var origin := Vector2(building.x, building.y)
+	var nearest := Vector2.INF
+	var best_distance := INF
+	for node in snapshot.get("nodes", []):
+		if prototype_mode and int(node.kind) == SnapshotParser.OUTPOST_KIND:
+			nearest = Vector2(node.x, node.y)
+			break
+		if int(node.kind) > 1 or int(node.owner) == my_player:
+			continue
+		var point := Vector2(node.x, node.y)
+		var distance := origin.distance_squared_to(point)
+		if distance < best_distance:
+			nearest = point
+			best_distance = distance
+	if not nearest.is_finite():
+		_show_toast("附近的普通资源点已在我方控制下")
+		return
+	_send_rally(building_index, nearest)
+	rally_mode = false
+	structure_panel.hide()
+
+
+func _send_rally(building_index: int, point: Vector2) -> void:
+	var x := int(round(point.x))
+	var y := int(round(point.y))
+	net.send(C2S_SET_RALLY, PackedByteArray([building_index, x >> 8, x & 255, y >> 8, y & 255]))
 
 
 func _refresh_structure_panel() -> void:
@@ -1108,6 +1348,10 @@ func _on_menu_start() -> void:
 		menu_status.text = "正在连接服务端…"
 		if net == null or not net.is_socket_open():
 			_connect_server()
+		return
+	if prototype_mode:
+		menu_status.text = "正在创建原型对局…"
+		net.send(C2S_PROTOTYPE_START, PackedByteArray([my_alliance]))
 		return
 	menu_panel.visible = false
 	_build_deck_grid()
@@ -1147,6 +1391,11 @@ func _update_menu_preview() -> void:
 	if cards.is_empty():
 		menu_card_preview.text = ""
 		return
+	if prototype_mode:
+		menu_card_preview.text = "%s · 卡牌兵团原型\n\n打出兵团牌，再点同一张牌指挥整队。\n战术所解锁英雄、石墙和风暴。\n哨站扩展视野，临时盟友共享视野。\n\n备战 20 秒 · 资源每 4 秒恢复 1 点" % ALLIANCE_NAMES[my_alliance]
+		menu_legend.text = "操作\n\n造兵营 → 点基地附近的空地\n造前线塔 → 在金色塔位开工\n点法术 → 点地图施放\n\n滚轮缩放 · 右键拖动 · ESC 暂停"
+		return
+	menu_legend.text = TERRAIN_LEGEND
 	var pool_size := 0
 	for id in cards.keys():
 		if int(cards[id].alliance) == my_alliance:
@@ -1254,6 +1503,9 @@ func _on_message(cmd: int, payload: PackedByteArray) -> void:
 			b.get_u8()  # hand_size
 			b.get_u8()  # pool_size
 			build_stamp = _read_text(b)
+			prototype_mode = b.get_available_bytes() > 0 and b.get_u8() == 1
+			if prototype_mode:
+				DisplayServer.window_set_title("kingdom_fight · 战术原型")
 			board.my_player = my_player
 			conn_overlay.visible = false
 			status_label.text = "已连接 · %d 人混战 · build %s" % [4, build_stamp]
@@ -1278,6 +1530,13 @@ func _on_message(cmd: int, payload: PackedByteArray) -> void:
 			_parse_card_pool(payload)
 			if not auto_deck and not uitest_mode:
 				_load_profile()
+			if prototype_mode:
+				_build_menu_factions()
+				_update_menu_preview()
+				menu_status.text = "已连接 · 选阵营后开始原型对局"
+				if auto_deck:
+					_on_menu_start()
+				return
 			if show_deck_on_start:
 				show_deck_on_start = false
 				_on_menu_start()
@@ -1296,10 +1555,18 @@ func _on_message(cmd: int, payload: PackedByteArray) -> void:
 			start.get_u8()  # 我的座位
 			var total_seconds := start.get_u16()
 			var hq_unlock := start.get_u16()
+			menu_panel.hide()
 			deck_panel.visible = false
 			result_panel.visible = false
 			pause_panel.visible = false
 			pause_reply_timeout = 0.0
+			opening_complete = false
+			opening_label.text = ""
+			placing_barracks = false
+			_set_prototype_support_kind(-1)
+			if prototype_mode:
+				snapshot = {}
+				got_first_snapshot = false
 			match_active = true
 			selected_slot = -1
 			hq_targeting = false
@@ -1307,9 +1574,12 @@ func _on_message(cmd: int, payload: PackedByteArray) -> void:
 			status_label.text = "%s · 总部支援 %d 分后解锁" % [
 				ALLIANCE_NAMES[my_alliance], int(hq_unlock / 60)]
 			_set_hud_visible(true)
-			print("[client] 开局：%d 秒，总部支援 %d 秒解锁" % [total_seconds, hq_unlock])
+			if prototype_mode:
+				print("[client] 卡牌兵团原型开局：%d 秒" % total_seconds)
+			else:
+				print("[client] 开局：%d 秒，总部支援 %d 秒解锁" % [total_seconds, hq_unlock])
 			# 第一次玩的引导：不然不知道要先点手牌再点地图
-			_show_toast("点下方手牌 → 点地图放置")
+			_show_toast("点兵团牌部署，部署后再点同一张牌指挥整队" if prototype_mode else "点下方手牌 → 点地图放置")
 			if selftest_mode:
 				_run_selftest()
 		S2C_SNAPSHOT:
@@ -1347,9 +1617,9 @@ func _on_message(cmd: int, payload: PackedByteArray) -> void:
 		S2C_SET_RALLY_ACK:
 			var rack2 := _reader(payload)
 			if rack2.get_u8() == 0:
-				_show_toast("已指定攻击区域")
+				_show_toast("进攻目标已设定")
 			else:
-				_show_toast("指定失败")
+				_show_toast("目标不可用，请选地图内可通行的位置")
 		S2C_BUILD_TOWER_ACK:
 			var tack := _reader(payload)
 			var tresult := tack.get_u8()
@@ -1363,6 +1633,30 @@ func _on_message(cmd: int, payload: PackedByteArray) -> void:
 				hint_label.text = ""
 			else:
 				_show_toast(_play_result_text(tresult))
+		S2C_BUILD_BARRACKS_ACK:
+			var build_ack := _reader(payload)
+			var build_result := build_ack.get_u8()
+			if build_result == 0:
+				placing_barracks = false
+				board.set_placement(false, -1)
+				hint_label.text = ""
+				audio.play("place")
+				_show_toast("兵营已开工")
+			else:
+				_show_toast(_play_result_text(build_result))
+		S2C_PROTOTYPE_BUILD_ACK:
+			var build_result := _reader(payload).get_u8()
+			if build_result == 0:
+				_set_prototype_support_kind(-1)
+				board.set_placement(false, -1)
+				hint_label.text = ""
+				audio.play("place")
+				_show_toast("已开工")
+			else:
+				_show_toast(_play_result_text(build_result))
+		S2C_PROTOTYPE_TRUCE_ACK:
+			var truce_result := _reader(payload).get_u8()
+			_show_toast("临时盟约成立 · 共享视野 35 秒" if truce_result == 0 else _play_result_text(truce_result))
 		S2C_TERRITORY:
 			var town_reader := _reader(payload)
 			var town_len := town_reader.get_u16()
@@ -1401,7 +1695,10 @@ func _on_message(cmd: int, payload: PackedByteArray) -> void:
 			var uresult := uack.get_u8()
 			if uresult == 0:
 				audio.play("upgrade")
-				_show_toast("%s 升到 Lv%d" % [UPGRADE_NAMES[upgrade_id], level])
+				if prototype_mode:
+					_show_toast("科技已完成，进化将在下次部署长矛兵团时生效")
+				else:
+					_show_toast("%s 升到 Lv%d" % [UPGRADE_NAMES[upgrade_id], level])
 			else:
 				_show_toast("升级失败：%s" % _play_result_text(uresult))
 		S2C_DEMOLISH_ACK:
@@ -1414,6 +1711,10 @@ func _on_message(cmd: int, payload: PackedByteArray) -> void:
 				_show_toast("已拆除")
 			else:
 				_show_toast("拆不了：%s" % _play_result_text(dresult))
+		S2C_SQUAD_ORDER_ACK:
+			var order_result := _reader(payload).get_u8()
+			if order_result != 0:
+				_show_toast(_play_result_text(order_result))
 		S2C_PLAY_ACK:
 			var b := _reader(payload)
 			var slot := b.get_u8()
@@ -1433,7 +1734,10 @@ func _on_message(cmd: int, payload: PackedByteArray) -> void:
 				_refresh_hand_selection()
 		S2C_ERROR:
 			var b := _reader(payload)
-			status_label.text = "服务端错误：" + _read_text(b)
+			var message := "服务端错误：" + _read_text(b)
+			status_label.text = message
+			if prototype_mode and menu_panel.visible:
+				menu_status.text = message
 		_:
 			pass
 
@@ -1454,6 +1758,7 @@ func _read_text(buffer: StreamPeerBuffer) -> String:
 
 
 func _parse_card_pool(payload: PackedByteArray) -> void:
+	cards.clear()
 	var buffer := _reader(payload)
 	var count := buffer.get_u16()
 	for i in count:
@@ -1667,7 +1972,7 @@ func _sfx_build_completed(snap: Dictionary) -> void:
 			audio.play("build_done", -8.0)
 
 func _on_snapshot(payload: PackedByteArray) -> void:
-	var snap := SnapshotParser.parse(payload)
+	var snap := SnapshotParser.parse(payload, prototype_mode)
 	if not snap.get("ok", false):
 		push_warning("快照解析失败：%s" % snap.get("error", "unknown"))
 		return
@@ -1677,6 +1982,14 @@ func _on_snapshot(payload: PackedByteArray) -> void:
 	timer_label.text = "%d:%02d" % [snap["remaining"] / 60, snap["remaining"] % 60]
 	_sfx_build_completed(snap)
 	_refresh_player_hud(snap)
+	if prototype_mode:
+		if prototype_squad_slot >= 0 and not _prototype_squad_deployed(prototype_squad_slot):
+			_clear_prototype_squad_selection()
+		prototype_panel.refresh(snap, cards, my_player, selected_slot, prototype_squad_slot)
+		var until_march := int(snap.prototype.opening_left)
+		opening_label.text = "备战剩 %d 秒 · 可部署及下令，倒计时后行军" % until_march if until_march > 0 else ""
+	else:
+		_refresh_opening_guide(snap)
 	if (place_demo_pending or spell_demo_pending) and not hand_seen.is_empty():
 		var want_kind := 2 if place_demo_pending else 1   # 2=建筑牌 1=法术牌
 		for slot in hand_seen.size():
@@ -1732,6 +2045,34 @@ func _on_snapshot(payload: PackedByteArray) -> void:
 			snap["tick"], snap["res"][0], snap["res"][1], snap["res"][2], snap["res"][3],
 			str(snap["bases"])])
 	_refresh_hand()
+
+
+func _refresh_opening_guide(snap: Dictionary) -> void:
+	if opening_complete or auto_deck:
+		return
+	var elapsed := int(snap["tick"]) / 20
+	for node in snap.get("nodes", []):
+		if int(node.owner) == my_player:
+			opening_complete = true
+			opening_label.hide()
+			_show_toast("已占领资源点 · 资源收入与领地扩大")
+			return
+	if elapsed >= 180:
+		opening_complete = true
+		opening_label.hide()
+		return
+
+	var has_barracks := false
+	for building in snap.get("buildings", []):
+		if int(building.owner) != my_player or int(building.type) != 2:
+			continue
+		has_barracks = true
+		if int(building.rally_x) >= 0:
+			opening_label.text = "备战剩 %d 秒 · 部队出发后会自动占点" % (60 - elapsed) if elapsed < 60 \
+				else "部队出兵后会前往目标 · 到资源点范围内即可占领"
+			return
+	opening_label.text = "点自己的兵营 → 抢最近资源点" if has_barracks \
+		else "出兵营牌，在绿色格子放置兵营 · 手牌没有兵营时可右键换牌"
 
 
 func _refresh_player_hud(snap: Dictionary) -> void:
@@ -1807,12 +2148,11 @@ func _refresh_hq_button() -> void:
 	if hq_button == null:
 		return
 	var state := int(snapshot.get("hq_state", 0))
-	var territory := int(snapshot.get("res", [0, 0, 0, 0, 0])[4]) if snapshot.has("res") else 0
 	hq_button.disabled = state != 1
 	match state:
 		0: hq_button.text = "总部支援 · 未解锁"
 		1: hq_button.text = "总部支援 · 点击瞄准"
-		2: hq_button.text = "总部支援 · 领地 %d/30" % territory
+		2: hq_button.text = "总部支援 · 领地不足"
 		3: hq_button.text = "总部支援 · 冷却中"
 		_: hq_button.text = "总部支援"
 
@@ -1848,6 +2188,98 @@ func _on_upgrade_pressed(index: int) -> void:
 	var payload := PackedByteArray()
 	payload.append(index)
 	net.send(C2S_UPGRADE, payload)
+
+func _on_prototype_barracks() -> void:
+	if not match_active:
+		return
+	_clear_prototype_squad_selection()
+	_set_prototype_support_kind(-1)
+	selected_slot = -1
+	placing_barracks = true
+	rally_mode = false
+	demolish_mode = false
+	demolish_button.set_pressed_no_signal(false)
+	_refresh_hand_selection()
+	board.set_placement(true, 2, 2)
+	hint_label.text = "点基地附近空地建兵营"
+
+
+func _on_prototype_tower() -> void:
+	if not match_active or not snapshot.has("prototype"):
+		return
+	_clear_prototype_squad_selection()
+	_set_prototype_support_kind(-1)
+	placing_barracks = false
+	selected_slot = -1
+	_refresh_hand_selection()
+	board.set_placement(false, -1)
+	var site: Vector2 = snapshot.prototype.site
+	net.send(C2S_BUILD_TOWER, _point_payload(site))
+
+
+func _set_prototype_support_kind(kind: int) -> void:
+	prototype_support_kind = kind
+	if board != null:
+		board.placement_support_kind = kind
+
+
+func _on_prototype_support(kind: int) -> void:
+	if not match_active or pause_panel.visible or not snapshot.has("prototype"):
+		return
+	_clear_prototype_squad_selection()
+	_set_prototype_support_kind(kind)
+	selected_slot = -1
+	placing_barracks = false
+	rally_mode = false
+	demolish_mode = false
+	demolish_button.set_pressed_no_signal(false)
+	structure_panel.hide()
+	board.set_placement(true, 2, [3, 5, 4, 4][kind])
+	hint_label.text = "点己方兵团或基地附近空地建哨站" if kind == 1 else "点基地附近的空地建造"
+
+
+func _on_prototype_truce(partner: int) -> void:
+	if match_active and not pause_panel.visible and partner >= 0:
+		net.send(C2S_PROTOTYPE_TRUCE, PackedByteArray([partner]))
+
+
+func _prototype_squad_deployed(slot: int) -> bool:
+	var squads: Dictionary = snapshot.get("prototype", {}).get("squads", {})
+	for squad in squads.values():
+		if int(squad.owner) == my_player and int(squad.slot) == slot:
+			return true
+	return false
+
+
+func _clear_prototype_squad_selection() -> void:
+	prototype_squad_slot = -1
+	prototype_order = 0
+	if board != null:
+		board.selected_squad_slot = -1
+		board.queue_redraw()
+
+
+func _on_prototype_squad_order(order: int) -> void:
+	if not match_active or not _prototype_squad_deployed(prototype_squad_slot):
+		return
+	prototype_order = order
+	if order == 2:
+		_send_squad_order(Vector2.ZERO)
+		hint_label.text = "兵团正在撤回基地"
+	else:
+		hint_label.text = "点击地图选择驻守点" if order == 1 else "点击地图选择进攻路线的下一站"
+
+
+func _send_squad_order(point: Vector2) -> void:
+	var payload := PackedByteArray([prototype_squad_slot, prototype_order])
+	payload.append_array(_point_payload(point))
+	net.send(C2S_SQUAD_ORDER, payload)
+
+
+func _point_payload(point: Vector2) -> PackedByteArray:
+	var x := roundi(point.x)
+	var y := roundi(point.y)
+	return PackedByteArray([(x >> 8) & 255, x & 255, (y >> 8) & 255, y & 255])
 
 
 func _on_tower_button_toggled(pressed: bool) -> void:
@@ -1902,6 +2334,7 @@ func _on_repair_toggled(pressed: bool) -> void:
 func _on_demolish_toggled(pressed: bool) -> void:
 	demolish_mode = pressed
 	if pressed:
+		placing_barracks = false
 		repair_mode = false
 		if repair_button != null:
 			repair_button.set_pressed_no_signal(false)
@@ -1922,6 +2355,8 @@ func _on_zoom_pressed(index: int) -> void:
 
 # 手牌刷新：只做"数据 + 布局滑移"。出牌/抽牌的飞行由 _fly_ghost 负责。
 func _refresh_hand() -> void:
+	if prototype_mode:
+		return
 	var hand: Array = snapshot.get("hand", [])
 	var res: Array = snapshot.get("res", [0, 0, 0, 0, 0])
 	var signature := str(hand) + "|" + str(res)
@@ -2071,6 +2506,28 @@ func _shake_deck() -> void:
 func _on_hand_slot_pressed(slot: int) -> void:
 	if not match_active:
 		return
+	if prototype_mode:
+		if prototype_panel.card_buttons[slot].disabled or not snapshot.has("prototype"):
+			return
+		_set_prototype_support_kind(-1)
+		placing_barracks = false
+		demolish_mode = false
+		demolish_button.set_pressed_no_signal(false)
+		if _prototype_squad_deployed(slot):
+			var was_selected := prototype_squad_slot == slot
+			_clear_prototype_squad_selection()
+			selected_slot = -1
+			rally_mode = false
+			structure_panel.hide()
+			board.set_placement(false, -1)
+			if not was_selected:
+				prototype_squad_slot = slot
+				board.selected_squad_slot = slot
+				hint_label.text = "点击地图进攻 / 改道，或选驻守、撤回基地"
+			else:
+				hint_label.text = ""
+			return
+		_clear_prototype_squad_selection()
 	if structure_panel != null:
 		structure_panel.visible = false
 	rally_mode = false
@@ -2101,9 +2558,9 @@ func _on_hand_slot_pressed(slot: int) -> void:
 			else:
 				hint_label.text = "点地图放建筑：绿色格子才能放（不能重叠）"
 		elif kind == 1:
-			hint_label.text = "点地图放法术：格子显示作用范围"
+			hint_label.text = "点有视野的区域释放技能" if prototype_mode else "点地图放法术：格子显示作用范围"
 		else:
-			hint_label.text = "点地图投放部队（只能放基地周围）"
+			hint_label.text = "点基地或己方兵团附近让英雄入场" if prototype_mode and slot == 4 else "点基地附近部署兵团"
 	_refresh_hand_selection()
 
 
@@ -2116,6 +2573,25 @@ func _refresh_hand_selection() -> void:
 
 func _on_play_requested(world_pos: Vector2) -> void:
 	if not match_active or pause_panel.visible or pause_reply_timeout > 0.0:
+		return
+	if prototype_support_kind >= 0:
+		var payload := PackedByteArray([prototype_support_kind])
+		payload.append_array(_point_payload(world_pos))
+		net.send(C2S_PROTOTYPE_BUILD, payload)
+		return
+	if placing_barracks:
+		if board.placement_ok_at(world_pos):
+			net.send(C2S_BUILD_BARRACKS, _point_payload(world_pos))
+		else:
+			_show_toast("请选择基地附近空地，避开前线塔位")
+		return
+	if rally_mode and rally_index >= 0:
+		rally_mode = false
+		_send_rally(rally_index, world_pos)
+		hint_label.text = ""
+		return
+	if prototype_mode and prototype_squad_slot >= 0 and prototype_order != 2:
+		_send_squad_order(world_pos)
 		return
 	# 修复模式：花钱把自家受损建筑/塔补满
 	if repair_mode:
@@ -2174,20 +2650,6 @@ func _on_play_requested(world_pos: Vector2) -> void:
 		tpay.append(ty & 0xFF)
 		net.send(C2S_BUILD_TOWER, tpay)
 		return
-	# 指定攻击区域：下一次点击地图就是这个兵营的目标点
-	if rally_mode and rally_index >= 0:
-		rally_mode = false
-		var rpay := PackedByteArray()
-		rpay.append(rally_index)
-		var rx := int(round(world_pos.x))
-		var ry := int(round(world_pos.y))
-		rpay.append((rx >> 8) & 0xFF)
-		rpay.append(rx & 0xFF)
-		rpay.append((ry >> 8) & 0xFF)
-		rpay.append(ry & 0xFF)
-		net.send(C2S_SET_RALLY, rpay)
-		hint_label.text = ""
-		return
 	# 没选牌、也没在任何模式里：点建筑/塔 = 打开详情面板
 	if selected_slot < 0:
 		var picked: Dictionary = board.pick_structure(world_pos)
@@ -2218,7 +2680,7 @@ func _send_play(slot: int, x: int, y: int) -> void:
 	payload.append(y & 0xFF)
 	net.send(C2S_PLAY, payload)
 	# 出牌动画：复制一张牌从手牌位置飞到点击处（手牌节点自己不动）
-	if slot >= 0 and slot < hand_buttons.size():
+	if not prototype_mode and slot >= 0 and slot < hand_buttons.size():
 		var hand_now: Array = snapshot.get("hand", [])
 		if slot < hand_now.size():
 			var played_id := int(hand_now[slot])
@@ -2328,9 +2790,11 @@ func _on_match_over(payload: PackedByteArray) -> void:
 	match_active = false
 	pause_panel.visible = false
 	pause_reply_timeout = 0.0
+	opening_label.hide()
 	board.set_placement(false, -1)
 	selected_slot = -1
 	result_panel.visible = true
+	change_deck_button.visible = not prototype_mode
 	if winner == 255:
 		audio.play("defeat")
 	elif winner == my_player:
@@ -2339,6 +2803,8 @@ func _on_match_over(payload: PackedByteArray) -> void:
 		audio.play("defeat")
 
 	var reason_text := "基地被摧毁" if reason == 1 else "时间到，按基地血量判定"
+	if prototype_mode and reason != 1:
+		reason_text = "时间到，先比基地剩余血量比例，再比控制的据点数"
 	var headline := "平局"
 	if winner != 255:
 		headline = "胜利" if winner == my_player else "失败 · %s 获胜" % PLAYER_NAMES[winner]
@@ -2399,6 +2865,10 @@ func _on_apply_starter() -> void:
 			continue
 		picks.append(id)
 	picks = picks.slice(0, deck_required)
+	for i in picks.size():
+		if int(cards[picks[i]]["building"]) == 2:
+			picks.push_front(picks.pop_at(i))
+			break
 
 	selected_cards.clear()
 	for id in picks:
@@ -2451,8 +2921,12 @@ func _play_result_text(result: int) -> String:
 		4: return "不能放在这里"
 		5: return "单位太多了"
 		6: return "建筑已满"
-		7: return "总部支援还没解锁"
-		8: return "总部支援冷却中"
+		8: return "尚未解锁"
+		9: return "冷却中"
+		10: return "这张牌的兵团已经在场"
+		11: return "兵团已离场"
+		12: return "目标区域没有视野"
+		13: return "此时无法结盟，请等备战、现有停战或结盟冷却结束"
 		_: return "出牌失败"
 
 
@@ -2473,5 +2947,9 @@ func _input(event: InputEvent) -> void:
 				_on_hand_slot_pressed(event.keycode - KEY_1)
 		elif event.keycode == KEY_ESCAPE:
 			selected_slot = -1
+			_clear_prototype_squad_selection()
+			_set_prototype_support_kind(-1)
+			rally_mode = false
+			placing_barracks = false
 			board.set_placement(false, -1)
 			_refresh_hand_selection()

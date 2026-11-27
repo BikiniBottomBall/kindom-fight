@@ -4,10 +4,12 @@ extends Control
 
 signal unit_chosen(building_index: int, unit_type: int)
 signal rally_requested(building_index: int)
+signal capture_requested(building_index: int)
 signal closed
 
 const PANEL_SIZE := Vector2(620, 400)
 const TYPE_NAMES := ["物资站", "能源站", "兵营", "研究所", "防御塔", "工程站"]
+const UNIT_CHOICES := [0, 1, 2, 3, 4, 8, 9, 10, 11]
 
 var _title: Label
 var _info: Label
@@ -15,6 +17,7 @@ var _unit_box: Control
 var _unit_buttons: Array = []
 var _hint: Label
 var _rally_button: Button
+var _capture_button: Button
 var _index := -1
 var _kind := 0
 
@@ -54,7 +57,7 @@ func _init() -> void:
 	box.set_border_width_all(2)
 	box.set_corner_radius_all(6)
 
-	for i in 9:
+	for i in UNIT_CHOICES.size():
 		var button := Button.new()
 		button.position = Vector2((i % 3) * 190, (i / 3) * 62)
 		button.size = Vector2(182, 52)
@@ -64,13 +67,13 @@ func _init() -> void:
 		button.add_theme_stylebox_override("disabled", box)
 		button.add_theme_font_size_override("font_size", 15)
 		button.visible = false
-		var type_index := i
-		button.pressed.connect(func() -> void: unit_chosen.emit(_index, type_index))
+		var unit_type: int = UNIT_CHOICES[i]
+		button.pressed.connect(func() -> void: unit_chosen.emit(_index, unit_type))
 		_unit_box.add_child(button)
 		_unit_buttons.append(button)
 
 	_hint = _label("", 16, Color(0.62, 0.7, 0.85))
-	_hint.position = Vector2(22, 330)
+	_hint.position = Vector2(22, 309)
 	_hint.size = Vector2(576, 26)
 	_hint.visible = false
 	add_child(_hint)
@@ -78,10 +81,18 @@ func _init() -> void:
 	_rally_button = Button.new()
 	_rally_button.text = "指定攻击区域"
 	_rally_button.position = Vector2(22, 340)
-	_rally_button.size = Vector2(240, 46)
+	_rally_button.size = Vector2(200, 46)
 	_rally_button.visible = false
 	_rally_button.pressed.connect(func() -> void: rally_requested.emit(_index))
 	add_child(_rally_button)
+
+	_capture_button = Button.new()
+	_capture_button.text = "抢最近资源点"
+	_capture_button.position = Vector2(238, 340)
+	_capture_button.size = Vector2(200, 46)
+	_capture_button.hide()
+	_capture_button.pressed.connect(func() -> void: capture_requested.emit(_index))
+	add_child(_capture_button)
 
 	var close_button := Button.new()
 	close_button.text = "关闭"
@@ -100,7 +111,7 @@ func _label(text: String, font_size: int, color: Color) -> Label:
 
 
 ## building: 快照里的建筑字典；index: 服务端用的"自家建筑下标"；unit_table: 兵种表
-func show_building(building: Dictionary, index: int, unit_table: Dictionary) -> void:
+func show_building(building: Dictionary, index: int, unit_table: Dictionary, prototype := false) -> void:
 	_index = index
 	_kind = 0
 	visible = true
@@ -116,10 +127,21 @@ func show_building(building: Dictionary, index: int, unit_table: Dictionary) -> 
 	_info.text = info + "\n" + _rally_text(building)
 
 	var is_barracks := type == 2
-	_rally_button.visible = is_barracks
-	_hint.visible = is_barracks
+	if prototype:
+		match type:
+			2: _info.text = info + "\n完工后解锁弓兵团，从卡牌栏部署"
+			3:
+				_title.text = "战术所"
+				_info.text = info + "\n完工解锁先锋统帅、石墙封路和破障风暴"
+			5:
+				_title.text = "哨站"
+				_info.text = info + "\n完工提供 740 范围视野，可与临时盟友共享"
+	var shows_training := is_barracks and not prototype
+	_rally_button.visible = shows_training
+	_capture_button.visible = shows_training
+	_hint.visible = shows_training
 	_hint.text = "点下面按钮切换这个兵营训练什么（不同兵种训练时间不同）"
-	_fill_units(is_barracks, train_unit, unit_table)
+	_fill_units(shows_training, train_unit, unit_table)
 
 
 ## tower: 快照里的塔字典
@@ -128,14 +150,24 @@ func show_tower(tower: Dictionary, unit_table: Dictionary, tower_range: float) -
 	_kind = 1
 	visible = true
 	_title.text = "防御塔"
+	var kind := int(tower.get("kind", -1))
+	if kind >= 0:
+		_title.text = ["前线塔", "箭塔", "寒霜塔"][kind]
+		tower_range += [0.0, 55.0, -35.0][kind]
 	var progress := int(tower.get("progress", 100))
 	var info := "血量 %d / %d" % [int(tower.get("hp", 0)), int(tower.get("max_hp", 0))]
 	info += "　射程 %d" % int(tower_range)
 	if progress < 100:
 		info += "　建造中 %d%%" % progress
-	_info.text = info + "\n塔是固定槽位建筑：只能查看，不占卡组"
+	if kind >= 0:
+		_info.text = info + ["\n完工增加资源上限，保护基地。", "\n擅长远距离持续火力。", "\n命中会降低来袭兵团的移速。"][kind]
+		if int(tower.get("disabled", 0)) > 0:
+			_info.text += "　冻结中 %ds" % int(tower.disabled)
+	else:
+		_info.text = info + "\n塔是固定槽位建筑：只能查看，不占卡组"
 	_fill_units(false, -1, unit_table)
 	_rally_button.visible = false
+	_capture_button.hide()
 	_hint.visible = false
 
 
@@ -144,9 +176,8 @@ func _fill_units(is_barracks: bool, current: int, unit_table: Dictionary) -> voi
 		_unit_buttons[i].visible = false
 	if not is_barracks:
 		return
-	var order := [0, 1, 2, 3, 4, 8, 9, 10, 11]
-	for i in order.size():
-		var type: int = order[i]
+	for i in UNIT_CHOICES.size():
+		var type: int = UNIT_CHOICES[i]
 		var button: Button = _unit_buttons[i]
 		var info: Dictionary = unit_table.get(type, {})
 		var seconds := int(info.get("train", 0)) / 20

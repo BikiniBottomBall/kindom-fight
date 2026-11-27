@@ -7,6 +7,11 @@
 # 规矩：读之前先检查剩余字节，不够就返回 ok=false（不要返回半截垃圾数据）。
 extends RefCounted
 
+const OUTPOST_KIND := 4
+const VISION_CELL := 160
+const VISION_COLS := 30
+const VISION_ROWS := 20
+
 
 class Cursor:
 	var buf: StreamPeerBuffer
@@ -43,8 +48,11 @@ class Cursor:
 	func u32() -> int:
 		return buf.get_u32() if _need(4) else 0
 
+	func bytes(count: int) -> PackedByteArray:
+		return buf.get_data(count)[1] if _need(count) else PackedByteArray()
 
-static func parse(payload: PackedByteArray) -> Dictionary:
+
+static func parse(payload: PackedByteArray, prototype := false) -> Dictionary:
 	var c := Cursor.new(payload)
 	var snap := {}
 
@@ -125,7 +133,7 @@ static func parse(payload: PackedByteArray) -> Dictionary:
 		var progress := c.u8()
 		var capturer := c.u8() - 1
 		var flags := c.u8()
-		if kind > 3:
+		if kind > (OUTPOST_KIND if prototype else 3):
 			push_warning("节点 kind 异常=%d（快照解析可能错位）" % kind)
 			kind = 0
 		nodes.append({
@@ -142,6 +150,39 @@ static func parse(payload: PackedByteArray) -> Dictionary:
 	snap["upgrades"] = upgrades
 	snap["building_cap"] = c.u8()
 	snap["tower_cap"] = c.u8()
+	if prototype:
+		snap["prototype"] = {
+			"site": Vector2(c.i16(), c.i16()),
+			"capacity": c.u8(), "talent": c.u8(),
+			"opening_left": c.u8(), "build_left": c.u8(),
+			"resource": c.u8(),
+			"squads": {},
+		}
+		for i in c.u8():
+			var id := c.u16()
+			snap.prototype.squads[id] = {
+				"owner": c.u8(), "slot": c.u8(), "order": c.u8(),
+				"members": c.u8(),
+				"target": Vector2(c.i16(), c.i16()),
+			}
+		var tower_details := {}
+		for i in c.u8():
+			var tower_id := c.u16()
+			tower_details[tower_id] = {"kind": c.u8(), "disabled": c.u8()}
+		for tower in towers:
+			tower.merge(tower_details.get(int(tower.id), {}))
+		snap.prototype.walls = []
+		for i in c.u8():
+			snap.prototype.walls.append({
+				"center": Vector2(c.i16(), c.i16()), "owner": c.u8(),
+				"vertical": c.u8() != 0, "left": c.u8(),
+			})
+		snap.prototype.storm_left = c.u8()
+		snap.prototype.regen_seconds = c.u8()
+		snap.prototype.truces = []
+		for i in 4:
+			snap.prototype.truces.append({"partner": c.u8() - 1, "left": c.u8()})
+		snap.prototype.vision = c.bytes(VISION_COLS * VISION_ROWS)
 
 	snap["ok"] = c.ok
 	snap["error"] = c.error
