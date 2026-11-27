@@ -5,10 +5,11 @@
 ## 0. 自动化（必须全绿）
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File build.ps1 test                    # 130 个 C++ 单测（Windows）
+powershell -ExecutionPolicy Bypass -File build.ps1 test                    # 140 个 C++ 单测（Windows）
 wsl bash -lc "cd /mnt/d/Code/DSH/*Game* && ./build.sh test"                # 同上，WSL / Linux
 wsl bash -lc "cd /mnt/d/Code/DSH/*Game* && ./build.sh smoke"               # 服务端真实 TCP 端到端
-wsl bash -lc "cd /mnt/d/Code/DSH/*Game* && ./build.sh bench 12"            # 节奏跑分 + 门禁
+.\build\bin\kingdom_fight_bench.exe --matches 12 --shipping                # 节奏跑分 + 门禁（Windows）
+wsl bash -lc "cd /mnt/d/Code/DSH/*Game* && ./build.sh bench 12"            # 同上，WSL / Linux
 bash tools/run_godot_tests.sh                                              # 客户端 51 + 56 项断言
 ```
 
@@ -32,6 +33,18 @@ bash tools/run_godot_tests.sh                                              # 客
 - [ ] 「成长树」开 → 整页显示 12 个节点，科技不够时按钮是灰的
 - [ ] 占点后领地上涨，建筑上限跟着变（`clamp(4 + 领地/10 + 经济枢纽, 4, 11)`）
 - [ ] 3 分钟后（或 `--fast` 1 分钟后）「总部支援」可点，点地图有爆炸音效
+
+## 2.5 原型模式（`run-demo.cmd --prototype`）
+
+- [ ] 开局行动点 1/1、每 4 秒 +1；「备战 20 秒」倒计时可见，结束后兵团自行行军
+- [ ] 点长矛兵团 → 基地附近部署（点数扣到 0）；点同一张牌能改令：进攻 / 驻守 / 撤回基地
+- [ ] 兵营完工后弓兵团可用；两支兵团能同时在场；全灭的那一栏立刻能重新部署
+- [ ] 前线塔完工：行动点上限 +1，两个进化按钮亮起；选一个后**下次**部署才生效，不替换在场兵团
+- [ ] 战术所完工：统帅能在兵团旁入场并给附近友军增益；石墙确实挡住通行；风暴把墙拆掉
+- [ ] 中央据点单方驻留 5 秒归自己（有人抢会重置），控制方上限 +1
+- [ ] 备战结束后能签盟约：双方停手并共享视野；35 秒后恢复敌对
+- [ ] 6 分钟超时按基地血量比例、再按据点归属结算（不是按出生血量）
+- [ ] `godot --path client/godot -- --uitest --port=<端口>` 原型链路全过
 
 ## 3. 结束与重开
 

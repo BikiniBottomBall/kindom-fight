@@ -15,7 +15,7 @@ Cpp_Game_ Work/
 │  ├─ net/                  socket / poller / 拆包
 │  └─ (旧回合制代码，可忽略)
 ├─ tools/                   开发与运维脚本
-│  ├─ rts_server.cpp        服务端入口（--port / --fast / --no-ai）
+│  ├─ rts_server.cpp        服务端入口（--port / --fast / --no-ai / --prototype）
 │  ├─ rts_bench.cpp         批量对局跑分（平衡性/节奏回归）
 │  ├─ serve_wsl.sh          WSL 里编译 + 启动
 │  ├─ gen_art.py            生成占位美术（Pillow，像素风）
@@ -23,17 +23,18 @@ Cpp_Game_ Work/
 │  ├─ speed_probe.cpp       量单位真实移速（排查速度和表里不一致）
 │  └─ smoke_rts.py          协议级冒烟测试
 ├─ client/godot/            Godot 4 表现层（只负责画和发意图，不含规则）
-│  ├─ scripts/main.gd       总控：连服务器、界面、手牌、成长树、拆除
+│  ├─ scripts/main.gd       总控：连服务器、界面、手牌、成长树、拆除、--uitest
 │  ├─ scripts/board.gd      战场绘制：地形烘焙、单位/建筑、相机、小地图
+│  ├─ scripts/prototype_panel.gd  原型面板：兵团牌 / 建造 / 下令 / 盟约
 │  ├─ scripts/card_view.gd  卡牌自绘控件 + 抽牌/出牌动画
 │  ├─ scripts/art.gd        美术加载器（缺图自动回退到色块）
 │  ├─ scripts/kf_net.gd     网络（收发帧、断线重连）
 │  ├─ assets/               **美术资源**：替换这里即可，见下
 │  └─ tests/                GDScript 协议测试
-├─ tests/                   C++ 单测（130 个，包含模拟/协议/地形/卡牌）
+├─ tests/                   C++ 单测（140 个，包含模拟/协议/地形/卡牌/原型）
 ├─ docs/                    设计文档 + ADR + 截图
 ├─ build*/                  编译产物（已 gitignore）
-└─ run-demo.cmd / demo.ps1  一键启动（WSL 服务端 + Godot 客户端）
+└─ run-demo.cmd / demo.ps1  一键启动（本机服务端 + Godot 客户端；--prototype 进兵团原型）
 ```
 
 ## 我要改 X，该动哪里？
@@ -50,6 +51,8 @@ Cpp_Game_ Work/
 | 建造时间/工程兵加成 | `types.h` 的 `kBuildTicks` / `kEngineerBuildBonus` |
 | 界面布局 / 文案 | `client/godot/scripts/main.gd` |
 | 战场绘制 / 相机 / 小地图 | `client/godot/scripts/board.gd` |
+| 原型模式规则（资源/兵团/命令/据点/盟约） | `src/rts/sim.cpp` 的 `prototype_*` + `types.h` 的 `kPrototype*` |
+| 原型面板按钮排布 | `client/godot/scripts/prototype_panel.gd` |
 | 音效/音乐 | 见下面「音频」一节 |
 | 美术 | `client/godot/assets/`（见 `client/godot/assets/README.md`） |
 
@@ -70,16 +73,14 @@ Cpp_Game_ Work/
 ## 常用命令
 
 ```powershell
-# 跑服务端（WSL 编译 + 启动）
-wsl bash -lc "cd /mnt/d/Code/DSH/*Game* && ./tools/serve_wsl.sh 9700"
+# 一键（服务端 + 客户端；加 --prototype 进卡牌兵团原型）
+.\run-demo.cmd
+.\run-demo.cmd --prototype 9700
 
-# 跑客户端
+# 单跑客户端
 godot --path client/godot
 
-# 一键（服务端 + 客户端）
-.\run-demo.cmd
-
-# C++ 单测（130）
+# C++ 单测（140）
 powershell -ExecutionPolicy Bypass -File build.ps1 test        # Windows（MSYS2 g++，不需要 WSL）
 wsl bash -lc "cd /mnt/d/Code/DSH/*Game* && ./build.sh test"    # WSL / Linux
 
@@ -90,6 +91,7 @@ wsl bash -lc "cd /mnt/d/Code/DSH/*Game* && ./build.sh smoke"
 bash tools/run_godot_tests.sh
 
 # 平衡/节奏跑分（12 局，出厂节奏 + 门禁；加 --watch 看每局收官状态）
+.\build\bin\kingdom_fight_bench.exe --matches 12 --shipping
 wsl bash -lc "cd /mnt/d/Code/DSH/*Game* && ./build.sh bench 12"
 
 # 量 tick 速率（排查"游戏像加速"）
