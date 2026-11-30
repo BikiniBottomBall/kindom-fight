@@ -8,6 +8,7 @@ extends Control
 
 const NetScript = preload("res://scripts/kf_net.gd")
 const BoardScript = preload("res://scripts/board.gd")
+const PostFXScript = preload("res://scripts/post_fx.gd")
 
 const SERVER_HOST := "127.0.0.1"
 const SERVER_PORT := 9700
@@ -79,6 +80,7 @@ const RES_COLORS := [
 
 var net: Node
 var board: Node2D
+var post_fx: ColorRect
 var ui_font: Font
 
 var cards := {}  # id -> {"name": String, "costs": Array, "kind": int, "alliance": int}
@@ -242,6 +244,8 @@ func _ready() -> void:
 	if placeholder != null:
 		placeholder.queue_free()
 	_build_board()
+	# 后处理层必须插在 board 之后、HUD 之前：只处理战场，HUD 保持清晰。
+	_build_post_fx()
 	_build_hud()
 	_build_deck_panel()
 	_build_result_panel()
@@ -571,6 +575,16 @@ func _build_board() -> void:
 	add_child(board)
 	board.font = ui_font
 	board.play_requested.connect(_on_play_requested)
+
+
+# Cinderwatch 风格后处理（抖动量化 / 分离调色 / 暗角 / 颗粒 / 移轴）。
+# --nofx 关掉；F8 运行时开关；F9 调参面板。参数存 user://post_fx.cfg。
+func _build_post_fx() -> void:
+	if OS.get_cmdline_user_args().has("--nofx"):
+		return
+	post_fx = PostFXScript.new()
+	post_fx.name = "PostFX"
+	add_child(post_fx)
 
 
 func _build_hud() -> void:
