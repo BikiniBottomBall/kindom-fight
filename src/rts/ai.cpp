@@ -50,7 +50,9 @@ constexpr std::array<Point, 12> kRingDirs{{
 void play_prototype_turn(Sim& sim, int player) {
     const auto& self = sim.player(player);
     const Point base = sim.base_position(player);
-    const Point site = sim.prototype_tower_site(player);
+    Point site = sim.prototype_tower_site(player);
+    const bool region = sim.config().region_battle;
+    if (region) site = {base.x + (site.x - base.x) * 3 / 5, base.y + (site.y - base.y) * 3 / 5};
     if (sim.tick() >= self.build_ready_tick) {
         const bool has_frontline = std::any_of(self.towers.begin(), self.towers.end(), [](const Tower& tower) {
             return tower.kind == TowerKind::Frontline && tower.hp > 0;
@@ -83,16 +85,42 @@ void play_prototype_turn(Sim& sim, int player) {
     if (self.prototype_talent == 0 && sim.prototype_tower_online(player)) {
         sim.upgrade(player, player % 2);
     }
-    for (int slot = 0; slot < 2; ++slot) {
-        if (sim.prototype_squad(player, slot)) continue;
-        if (sim.play_card(player, slot, base.x, base.y) == PlayResult::Ok) {
-            sim.order_prototype_squad(player, slot, SquadOrder::Attack, kCenter.x, kCenter.y);
+    const Point squad_target = region && sim.enemy_units_within(player, base.x, base.y, 350) > 0 ? base : kCenter;
+    if (region) {
+        // 地区战手牌是动态的：先按兵团句柄下令，再用牌种（不是槽位）找能出的卡。
+        const auto squads = sim.prototype_squad_slots(player);
+        for (const int handle : squads) {
+            const Unit* squad = sim.prototype_squad(player, handle);
+            if (squad && (squad->order_x != squad_target.x || squad->order_y != squad_target.y)) {
+                sim.order_prototype_squad(player, handle, SquadOrder::Attack, squad_target.x, squad_target.y);
+            }
+        }
+        if (squads.size() < 2) {
+            bool played = false;
+            for (int pass = 0; pass < 2 && !played; ++pass) {
+                for (int slot = 0; slot < static_cast<int>(self.region_hand.size()) && !played; ++slot) {
+                    const int card_id = self.region_hand[static_cast<std::size_t>(slot)];
+                    if (card_id < 0) continue;
+                    const bool unit = prototype_card_def(card_id).kind == CardKind::Unit;
+                    if ((pass == 0) != unit) continue;
+                    played = sim.play_card(player, slot, base.x, base.y) == PlayResult::Ok;
+                }
+            }
+        }
+    } else {
+        for (int slot = 0; slot < 2; ++slot) {
+            const Unit* squad = sim.prototype_squad(player, slot);
+            if (squad) {
+                continue;
+            } else if (sim.play_card(player, slot, base.x, base.y) == PlayResult::Ok) {
+                sim.order_prototype_squad(player, slot, SquadOrder::Attack, squad_target.x, squad_target.y);
+            }
         }
     }
     if (sim.tick() < sim.opening_ticks()) return;
 
     const Unit* front = sim.prototype_squad(player, 0);
-    if (front && !sim.prototype_squad(player, kPrototypeHeroSlot)) {
+    if (!region && front && !sim.prototype_squad(player, kPrototypeHeroSlot)) {
         const int x = front->x;
         const int y = front->y;
         const int target_x = front->order_x;
@@ -104,7 +132,7 @@ void play_prototype_turn(Sim& sim, int player) {
         }
     }
     const bool has_tactics = sim.prototype_building_online(player, BuildingType::Lab);
-    if (front && has_tactics && sim.prototype_capacity(player) >= 2) {
+    if (!region && front && has_tactics && sim.prototype_capacity(player) >= 2) {
         for (const auto& wall : sim.prototype_walls()) {
             const int dx = wall.center.x - front->x;
             const int dy = wall.center.y - front->y;
@@ -114,7 +142,7 @@ void play_prototype_turn(Sim& sim, int player) {
         }
     }
 
-    if (sim.nodes().front().owner == player && !sim.nodes().front().contested &&
+    if (!region && sim.nodes().front().owner == player && !sim.nodes().front().contested &&
         sim.prototype_squad(player, 1)) {
         const Unit* spear = sim.prototype_squad(player, 0);
         if (spear) {

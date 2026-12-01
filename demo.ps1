@@ -22,6 +22,11 @@ param(
     [string]$Godot = "D:\steam\steamapps\common\Godot Engine\godot.windows.opt.tools.64.exe",
     [switch]$Fast,
     [switch]$Prototype,
+    [switch]$Region,
+    [ValidateSet("minor", "vanguard", "combine", "order", "swarm")]
+    [string]$RegionOwner = "minor",
+    [ValidateRange(30, 3600)]
+    [int]$RegionSeconds = 360,
     [switch]$Wsl
 )
 
@@ -42,7 +47,8 @@ if (-not (Test-Path $Godot)) {
 # ---- 1) server: build if missing, then start it ---------------------------
 $serverArgs = @("--port", "$Port", "--ai-level", $AiLevel)
 if ($Fast) { $serverArgs += "--fast" }
-if ($Prototype) { $serverArgs += "--prototype" }
+if ($Region) { $serverArgs += @("--region", "--region-owner", $RegionOwner, "--region-seconds", "$RegionSeconds") }
+elseif ($Prototype) { $serverArgs += "--prototype" }
 
 if ($Wsl) {
     # Legacy path: build + run inside WSL (uses the real epoll backend).

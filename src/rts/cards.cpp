@@ -253,6 +253,8 @@ const char* to_string(NodeKind kind) {
         case NodeKind::Rich:     return "rich";
         case NodeKind::Town:     return "town";
         case NodeKind::Outpost: return "outpost";
+        case NodeKind::RegionObjective: return "region_objective";
+        case NodeKind::HomeOutpost:     return "home_outpost";
         case NodeKind::Count:    break;
     }
     return "unknown";
@@ -307,6 +309,8 @@ const char* to_string(WinReason reason) {
         case WinReason::TimeoutBaseHp: return "timeout_base_hp";
         case WinReason::TimeoutDraw:   return "timeout_draw";
         case WinReason::Surrender:     return "surrender";
+        case WinReason::RegionCaptured: return "region_captured";
+        case WinReason::RegionHeld:     return "region_held";
     }
     return "unknown";
 }

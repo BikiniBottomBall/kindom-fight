@@ -104,8 +104,9 @@ private:
 // ---- 下行（服务端 → 客户端） ---------------------------------------------
 
 [[nodiscard]] std::string encode_welcome(int player, int ai_players, int human_players,
-                                        const std::string& build_stamp, bool prototype = false);
-[[nodiscard]] std::string encode_card_pool(bool prototype = false);
+                                        const std::string& build_stamp, bool prototype = false,
+                                        bool region_battle = false);
+[[nodiscard]] std::string encode_card_pool(bool prototype = false, bool region = false);
 // 地形 + 四家基地坐标：开局前发一次，客户端不自己生成地图
 [[nodiscard]] std::string encode_map(const Sim& sim);
 [[nodiscard]] std::string encode_match_start(const Sim& sim, int player);

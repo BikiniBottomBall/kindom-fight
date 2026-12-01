@@ -60,6 +60,8 @@ struct MatchConfig {
     // 注意：这是**唯一**的一处定义，别再另开一个同名常量（以前就撞过一次）。
     int hq_cost_territory = 15;
     bool prototype = false;
+    bool region_battle = false;
+    int region_owner = -1;  // 参战席位，-1 表示地区由地方守军控制。
 };
 
 inline constexpr int kPrototypeOpeningSeconds = 20;
@@ -145,6 +147,8 @@ enum class NodeKind : std::uint8_t {
     Rich,          // 高资源片区：物资 + 能源，产量翻倍，占地一片
     Town,          // 城镇据点：原星球守军，固定工事 + 固定产出，打掉核心才能占
     Outpost,       // 原型中立据点：持有时增加一点资源上限
+    RegionObjective,
+    HomeOutpost,
     Count,
 };
 
@@ -346,6 +350,40 @@ inline constexpr std::array<int, 7> kPrototypeCards{
     kPrototypeHeroCard, kPrototypeWallCard, kPrototypeStormCard};
 inline constexpr int kPrototypeSquadMembers = 4;
 
+// ---- 地区战的牌库构筑与循环 ------------------------------------------------
+// 战前按顺序配 12 张，起手 5 张；兵团与一次性战术都在牌库里，建筑仍走独立建造栏。
+// 出牌从牌堆顶补一张；一次性战术结算后回**队尾**；兵团卡部署后留在场外，
+// 只有该兵团全灭才回队尾，之后才可能再被抽到。
+inline constexpr int kRegionDeckSize = 12;
+inline constexpr int kRegionHandSize = 5;
+inline constexpr int kRegionMaxSquads = 12;  // 兵团句柄上限（每张兵团卡一个）
+
+// 可入牌库的卡：5 种兵团卡 + 4 张一次性战术（含两张主线法术原型）。
+// 单卡最多 kMaxCardCopies 张，9 种 × 2 = 18 张可选空间，够拼 12 张。
+inline constexpr std::array<int, 9> kRegionDeckPool{
+    kPrototypeSpearCard, kPrototypeArcherCard, kPrototypeShieldCard, kPrototypeRiderCard,
+    kPrototypeHeroCard, kPrototypeWallCard, kPrototypeStormCard, 4, 30};
+
+[[nodiscard]] inline constexpr bool is_region_deck_card(int id) {
+    for (const int candidate : kRegionDeckPool) {
+        if (candidate == id) return true;
+    }
+    return false;
+}
+
+// 默认推荐牌组：和客户端「推荐」按钮的算法一致 —— 5 种兵团各 2 张（10 张），
+// 再按卡池顺序补两张战术：石墙×1 + 破障风暴×1，正好 12 张。
+inline constexpr std::array<int, kRegionDeckSize> kRegionStarterDeck{
+    kPrototypeSpearCard, kPrototypeSpearCard, kPrototypeArcherCard, kPrototypeArcherCard,
+    kPrototypeShieldCard, kPrototypeShieldCard, kPrototypeRiderCard, kPrototypeRiderCard,
+    kPrototypeHeroCard, kPrototypeHeroCard, kPrototypeWallCard, kPrototypeStormCard};
+
+// AI 牌组：更偏兵团，带两张轨道炮击和一张风暴。
+inline constexpr std::array<int, kRegionDeckSize> kRegionAiDeck{
+    kPrototypeSpearCard, kPrototypeSpearCard, kPrototypeArcherCard, kPrototypeArcherCard,
+    kPrototypeShieldCard, kPrototypeRiderCard, kPrototypeRiderCard, kPrototypeHeroCard,
+    kPrototypeWallCard, kPrototypeStormCard, 4, 4};
+
 [[nodiscard]] inline constexpr int prototype_card_cost(int id) {
     return id == kPrototypeSpearCard || id == kPrototypeCards[2] ? 1 : 2;
 }
@@ -377,6 +415,8 @@ struct Unit {
     int squad_slot = -1;
     int squad_members = 1;
     SquadOrder squad_order = SquadOrder::Hold;
+    // 地区战：这张兵团卡目前在场上（-1 = 不是牌库部署的）。全灭时按它回牌堆队尾。
+    int card_id = -1;
     int rooted_ticks = 0;
     int order_x = -1;   // 兵营指定的攻击区域（-1 = 没有）
     int order_y = -1;
@@ -446,6 +486,8 @@ enum class WinReason : std::uint8_t {
     TimeoutBaseHp,
     TimeoutDraw,
     Surrender,
+    RegionCaptured,
+    RegionHeld,
 };
 
 [[nodiscard]] const char* to_string(WinReason reason);

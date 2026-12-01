@@ -8,6 +8,8 @@
 extends RefCounted
 
 const OUTPOST_KIND := 4
+const REGION_OBJECTIVE_KIND := 5
+const HOME_OUTPOST_KIND := 6
 const VISION_CELL := 160
 const VISION_COLS := 30
 const VISION_ROWS := 20
@@ -69,7 +71,9 @@ static func parse(payload: PackedByteArray, prototype := false) -> Dictionary:
 
 	var hand := []
 	for i in c.u8():
-		hand.append(c.u16())
+		var card_id := c.u16()
+		# 地区战牌堆抽空后手牌槽是空的：0xFFFF 表示空槽。
+		hand.append(-1 if card_id == 0xFFFF else card_id)
 	snap["hand"] = hand
 
 	var bases := []
@@ -133,7 +137,7 @@ static func parse(payload: PackedByteArray, prototype := false) -> Dictionary:
 		var progress := c.u8()
 		var capturer := c.u8() - 1
 		var flags := c.u8()
-		if kind > (OUTPOST_KIND if prototype else 3):
+		if kind > (HOME_OUTPOST_KIND if prototype else 3):
 			push_warning("节点 kind 异常=%d（快照解析可能错位）" % kind)
 			kind = 0
 		nodes.append({
@@ -142,6 +146,8 @@ static func parse(payload: PackedByteArray, prototype := false) -> Dictionary:
 			"radius": c.u16(), "core_hp": c.u16(), "core_max": c.u16(),
 		})
 	snap["nodes"] = nodes
+	if not nodes.is_empty() and int(nodes[0].kind) == REGION_OBJECTIVE_KIND:
+		snap["region_battle"] = true
 
 	# 局内成长树：12 个节点（是否点亮 + 价格）
 	var upgrades := []
@@ -183,6 +189,9 @@ static func parse(payload: PackedByteArray, prototype := false) -> Dictionary:
 		for i in 4:
 			snap.prototype.truces.append({"partner": c.u8() - 1, "left": c.u8()})
 		snap.prototype.vision = c.bytes(VISION_COLS * VISION_ROWS)
+		# 地区战附加字段（旧模式没有）：牌堆剩余张数
+		if snap.get("region_battle", false):
+			snap.prototype.deck_count = c.u8()
 
 	snap["ok"] = c.ok
 	snap["error"] = c.error

@@ -1,5 +1,7 @@
 extends Control
 
+const SnapshotParser = preload("res://scripts/snapshot_parser.gd")
+
 signal barracks_requested
 signal tower_requested
 signal support_requested(kind: int)
@@ -7,6 +9,13 @@ signal talent_requested(branch: int)
 signal card_requested(slot: int)
 signal order_requested(order: int)
 signal truce_requested(partner: int)
+signal squad_requested(handle: int)
+
+# 和 src/rts/types.h 对齐（kCardCount = 40）。服务器是权威，这里只决定按钮禁用态和提示文案。
+const REGION_ARCHER_CARD := 41
+const REGION_HERO_CARD := 44
+const REGION_WALL_CARD := 45
+const REGION_STORM_CARD := 46
 
 const BUILD_NAMES := ["兵营", "前线塔", "战术所", "哨站", "箭塔", "寒霜塔"]
 
@@ -17,6 +26,7 @@ var talent_buttons: Array[Button] = []
 var card_buttons: Array[Button] = []
 var order_buttons: Array[Button] = []
 var truce_buttons: Array[Button] = []
+var squad_buttons: Array[Button] = []
 var capacity_label: Label
 
 
@@ -47,6 +57,12 @@ func _ready() -> void:
 		var button := _button("", Vector2(1090 + index * 147, 76), 139)
 		button.pressed.connect(func() -> void: truce_requested.emit(int(button.get_meta("partner", -1))))
 		truce_buttons.append(button)
+	# 地区战：兵团栏（句柄和手牌槽位解耦，所以单独列出来选）。
+	for index in 6:
+		var button := _button("", Vector2(index * 116, 76), 108)
+		button.visible = false
+		button.pressed.connect(func() -> void: squad_requested.emit(int(button.get_meta("handle", -1))))
+		squad_buttons.append(button)
 	capacity_label = Label.new()
 	capacity_label.position = Vector2(0, 81)
 	capacity_label.add_theme_font_size_override("font_size", 17)
@@ -67,6 +83,7 @@ func refresh(snap: Dictionary, cards: Dictionary, my_player: int, selected_slot:
 	var state: Dictionary = snap.get("prototype", {})
 	if state.is_empty():
 		return
+	var region := bool(snap.get("region_battle", false))
 	var owned_buildings := {}
 	var owned_towers := {}
 	for building in snap.get("buildings", []):
@@ -89,6 +106,9 @@ func refresh(snap: Dictionary, cards: Dictionary, my_player: int, selected_slot:
 		"较远射程，持续攻击来袭兵团。",
 		"降低敌方兵团移速，便于护卫和其他塔集火。",
 	]
+	if region:
+		build_info[1] = "在己方控制区自由选址。完工后行动点上限 +1。"
+		build_info[3] = "在己方控制区建造，完工后提供大范围视野。"
 	for index in build_buttons.size():
 		var button := build_buttons[index]
 		button.disabled = bool(existing[index]) or build_left > 0
@@ -97,6 +117,8 @@ func refresh(snap: Dictionary, cards: Dictionary, my_player: int, selected_slot:
 
 	var outpost_status := "未占领"
 	for node in snap.get("nodes", []):
+		if region and int(node.kind) != SnapshotParser.REGION_OBJECTIVE_KIND:
+			continue
 		if (int(node.flags) & 4) != 0:
 			outpost_status = "争夺中"
 		elif int(node.capturer) >= 0:
@@ -105,18 +127,30 @@ func refresh(snap: Dictionary, cards: Dictionary, my_player: int, selected_slot:
 			outpost_status = "我方控制"
 		elif int(node.owner) >= 0:
 			outpost_status = "%d 号控制" % (int(node.owner) + 1)
+		elif region and int(node.core_max) > 0:
+			outpost_status = "地方联盟控制"
 	var storm_left := int(state.storm_left)
 	var weather := "风暴 %ds · 灵能教团回资源更快" % storm_left if storm_left > 0 else "晴"
 	var capacity := int(state.capacity)
 	var resource := int(state.resource)
 	capacity_label.text = "资源 %d/%d · %d 秒回 1    基地 %d    据点 %s    %s" % [
 		resource, capacity, int(state.regen_seconds), int(snap.bases[my_player]), outpost_status, weather]
+	if region and snap.nodes.size() > my_player + 1:
+		var home: Dictionary = snap.nodes[my_player + 1]
+		var home_status := "争夺中" if (int(home.flags) & 4) != 0 else "我方控制"
+		if int(home.capturer) >= 0:
+			home_status += " · 敌方占领 %d%%" % int(home.progress)
+		capacity_label.text = "行动点 %d/%d    牌堆 %d    个人据点 %s    地区关键据点 %s    %s" % [
+			resource, capacity, int(state.get("deck_count", 0)), home_status, outpost_status, weather]
 	var talent := int(state.talent)
 	for branch in talent_buttons.size():
 		talent_buttons[branch].disabled = not tower_online or talent != 0
 		talent_buttons[branch].text = ["重装枪阵", "猎骑枪队"][branch] + (" ✓" if talent == branch + 1 else "")
 		talent_buttons[branch].tooltip_text = "前线塔完工可研究。下一次部署长矛兵团时生效。"
-	_refresh_truces(snap, state, my_player)
+	for button in truce_buttons:
+		button.visible = not region
+	if not region:
+		_refresh_truces(snap, state, my_player)
 
 	var deployed := {}
 	for squad in state.squads.values():
@@ -124,6 +158,22 @@ func refresh(snap: Dictionary, cards: Dictionary, my_player: int, selected_slot:
 			deployed[int(squad.slot)] = true
 	for button in order_buttons:
 		button.visible = deployed.has(squad_slot)
+
+	# 地区战：兵团是独立的一栏，点它选中后再下令；手牌只管出牌。
+	var handles := []
+	for squad in state.squads.values():
+		if int(squad.owner) == my_player:
+			handles.append(int(squad.slot))
+	handles.sort()
+	for index in squad_buttons.size():
+		var button := squad_buttons[index]
+		button.visible = region and index < handles.size()
+		if not button.visible:
+			continue
+		var handle: int = handles[index]
+		button.set_meta("handle", handle)
+		button.text = "兵团 %d%s" % [handle + 1, " ✓" if handle == squad_slot else ""]
+		button.modulate = Color("#ffdc91") if handle == squad_slot else Color.WHITE
 
 	var hand: Array = snap.get("hand", [])
 	var card_hints := [
@@ -135,13 +185,42 @@ func refresh(snap: Dictionary, cards: Dictionary, my_player: int, selected_slot:
 		"在可见地面竖起 26 秒的石墙，迫使兵团绕路。",
 		"摧毁范围内的石墙，并使全图进入 24 秒风暴。",
 	]
+	if region:
+		card_hints[5] = "在可见空地竖起石墙。石墙持续到战后或被风暴破除。"
 	for slot in card_buttons.size():
 		var button := card_buttons[slot]
 		button.visible = slot < hand.size()
 		if not button.visible:
 			continue
-		var card: Dictionary = cards.get(hand[slot], {})
+		var card_id := int(hand[slot])
+		var card: Dictionary = cards.get(card_id, {})
 		var cost := int(card.get("costs", [0, 0, 0, 0])[2])
+		if region:
+			# 手牌槽位不再代表卡的身份：门槛按卡种、是否在场按兵团句柄判断。
+			var required := ""
+			if card_id == REGION_ARCHER_CARD and not barracks_online:
+				required = "兵营"
+			elif card_id in [REGION_HERO_CARD, REGION_WALL_CARD, REGION_STORM_CARD] and not tactics_online:
+				required = "战术所"
+			var caption := ""
+			if not required.is_empty():
+				caption = " · 需" + required
+			elif capacity < cost:
+				caption = " · 需上限 %d" % cost
+			elif resource < cost:
+				caption = " · 资源不足"
+			if card_id < 0:
+				button.text = "%d —" % (slot + 1)
+				button.disabled = true
+			else:
+				button.text = "%d %s %d%s" % [slot + 1, card.get("name", ""), cost, caption]
+				button.disabled = not required.is_empty() or resource < cost
+			button.modulate = Color("#ffdc91") if slot == selected_slot else Color.WHITE
+			button.tooltip_text = str(card.get("name", "")) + "：" + (
+				"兵团卡，点地图部署。" if int(card.get("kind", 0)) == 0 else "战术卡，点地图释放。")
+			if not required.is_empty():
+				button.tooltip_text += " 需要" + required + "。"
+			continue
 		var required := ""
 		if slot == 1 and not barracks_online:
 			required = "兵营"

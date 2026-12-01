@@ -8,12 +8,16 @@ rem     "demo.ps1 is not digitally signed ... cannot be run on this system"
 rem This wrapper calls PowerShell with -ExecutionPolicy Bypass for this one
 rem process only, so nothing machine-wide is changed.
 rem
-rem Usage:  double-click, or  run-demo.cmd [--prototype] [port]
+rem Usage:  double-click, or  run-demo.cmd [--prototype ^| --region] [port]
 
 setlocal
 set MODE=
 if /I "%~1"=="--prototype" (
     set MODE=-Prototype
+    shift
+)
+if /I "%~1"=="--region" (
+    set MODE=-Region
     shift
 )
 set PORT=%~1

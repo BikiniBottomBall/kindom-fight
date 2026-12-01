@@ -290,6 +290,12 @@ func placement_ok_at(point: Vector2) -> bool:
 	if cols <= 0 or rows <= 0:
 		return false
 	var is_tower := placement_building == 4
+	if snapshot.get("region_battle", false):
+		if is_tower:
+			for tower in snapshot.get("towers", []):
+				if point.distance_squared_to(Vector2(tower.x, tower.y)) < 120.0 * 120.0:
+					return false
+		return _building_ok_at(point, true, false)
 	if snapshot.has("prototype") and placement_support_kind >= 0:
 		var base: Vector2 = bases[my_player]
 		var site: Vector2 = snapshot.prototype.site
@@ -495,10 +501,11 @@ func _draw() -> void:
 	_draw_terrain()
 	_draw_prototype_fog()
 	_draw_nodes()
-	if snapshot.has("prototype"):
+	if snapshot.has("prototype") and not snapshot.get("region_battle", false):
 		var site: Vector2 = snapshot.prototype.site
 		draw_circle(site, 52.0, Color(1.0, 0.76, 0.38, 0.16))
 		draw_arc(site, 52.0, 0.0, TAU, 32, Color(1.0, 0.76, 0.38, 0.9), 3.0, true)
+	if snapshot.has("prototype"):
 		_draw_prototype_walls()
 	_draw_rally_orders()
 	_draw_placement()
@@ -739,7 +746,9 @@ func _draw_nodes() -> void:
 		var active := (flags & 1) != 0
 		var surging := (flags & 2) != 0
 		var kind := int(node.kind)
-		var outpost := kind == SnapshotParser.OUTPOST_KIND
+		var regional := kind == SnapshotParser.REGION_OBJECTIVE_KIND
+		var home := kind == SnapshotParser.HOME_OUTPOST_KIND
+		var outpost := kind == SnapshotParser.OUTPOST_KIND or regional or home
 		var zone_radius := float(node.get("radius", 160))
 		var owner := int(node.get("owner", -1))
 		var color := Color("#f0b45a")
@@ -765,8 +774,13 @@ func _draw_nodes() -> void:
 		if outpost:
 			var label_size := int(17.0 / maxf(_scale, 0.05))
 			var label := "据点争夺中" if (flags & 4) != 0 else "中立据点  上限 +1"
+			if regional or home:
+				label = "地区关键据点" if regional else "个人据点"
+				if (flags & 4) != 0:
+					label += " · 争夺中"
 			var text_width := maxf(zone_radius * 2.0, label_size * 10.0)
-			draw_string(ThemeDB.fallback_font, pos + Vector2(-text_width * 0.5, -zone_radius - 20.0),
+			draw_string(font if font != null else ThemeDB.fallback_font,
+				pos + Vector2(-text_width * 0.5, -zone_radius - 20.0),
 				label, HORIZONTAL_ALIGNMENT_CENTER, text_width, label_size, outline)
 
 		# 中心图标
@@ -784,6 +798,9 @@ func _draw_nodes() -> void:
 		else:
 			draw_circle(pos, icon_radius, color.darkened(0.35))
 			draw_arc(pos, icon_radius, 0.0, TAU, 24, color, 2.5)
+		if regional and int(node.get("core_hp", 0)) > 0:
+			_draw_hp_bar(pos - Vector2(46, 72), 92.0, float(node.core_hp), float(node.core_max),
+				Color(0.85, 0.7, 1.0))
 
 		# 城镇据点：固定工事 + 中立核心血条 + 被攻破提示
 		if kind == 3:
@@ -861,6 +878,8 @@ func _draw_bases() -> void:
 		if p == my_player:
 			draw_arc(pos, 88.0, 0.0, TAU, 48, Color(1, 1, 1, 0.55), 3.0, true)
 
+		if snapshot.get("region_battle", false):
+			continue
 		_draw_hp_bar(Vector2(pos.x - 80, pos.y - 96), 160.0, hp,
 				int(base_max_hp[p]) if p < base_max_hp.size() else 3500, color)
 		if font != null:

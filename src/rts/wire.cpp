@@ -94,22 +94,42 @@ std::vector<std::uint8_t> Reader::raw(std::size_t length) {
 // ---- 下行 ----------------------------------------------------------------
 
 std::string encode_welcome(int player, int ai_players, int human_players,
-                           const std::string& build_stamp, bool prototype) {
+                           const std::string& build_stamp, bool prototype, bool region_battle) {
     Writer writer;
     writer.u8(static_cast<std::uint8_t>(player));
     writer.u8(static_cast<std::uint8_t>(ai_players));
     writer.u8(static_cast<std::uint8_t>(human_players));
     writer.u8(static_cast<std::uint8_t>(kPlayers));
-    writer.u8(static_cast<std::uint8_t>(kDeckSize));
-    writer.u8(static_cast<std::uint8_t>(kHandSize));
+    // 地区战是 12 张牌库 / 5 张起手；主线和旧原型保持原来的 8 / 4。
+    writer.u8(static_cast<std::uint8_t>(region_battle ? kRegionDeckSize : kDeckSize));
+    writer.u8(static_cast<std::uint8_t>(region_battle ? kRegionHandSize : kHandSize));
     writer.u8(static_cast<std::uint8_t>(kCardCount));
     writer.text(build_stamp);  // 编译时间戳：一眼看出跑的是不是最新构建
-    if (prototype) writer.u8(1);
+    if (prototype) writer.u8(region_battle ? 2 : 1);
     return writer.take();
 }
 
-std::string encode_card_pool(bool prototype) {
+std::string encode_card_pool(bool prototype, bool region) {
     Writer writer;
+    if (region) {
+        // 地区战只发可入牌库的卡（兵团 + 一次性战术），建筑仍走独立建造栏。
+        writer.u16(static_cast<std::uint16_t>(kRegionDeckPool.size()));
+        for (const int id : kRegionDeckPool) {
+            const CardDef& def = prototype_card_def(id);
+            writer.u16(static_cast<std::uint16_t>(def.id));
+            writer.u8(static_cast<std::uint8_t>(def.alliance));
+            writer.u8(static_cast<std::uint8_t>(def.kind));
+            writer.u16(static_cast<std::uint16_t>(def.cost_manpower));
+            writer.u16(static_cast<std::uint16_t>(def.cost_materiel));
+            writer.u16(static_cast<std::uint16_t>(prototype_card_cost(id)));
+            writer.u16(static_cast<std::uint16_t>(def.cost_tech));
+            writer.u16(static_cast<std::uint16_t>(def.radius));
+            writer.u8(255);
+            writer.u8(static_cast<std::uint8_t>(def.spell));
+            writer.text(def.name);
+        }
+        return writer.take();
+    }
     const int count = prototype ? kPrototypeCardCount : kCardCount;
     writer.u16(static_cast<std::uint16_t>(count));
     for (int id = 0; id < count; ++id) {
@@ -179,11 +199,19 @@ std::string encode_snapshot(const Sim& sim, int viewer) {
     writer.u16(clamp_u16(mine.tech));
     writer.u16(clamp_u16(mine.territory));
 
-    const int hand_size = sim.config().prototype ? static_cast<int>(kPrototypeCards.size()) : kHandSize;
+    const bool region = sim.config().region_battle;
+    const int hand_size = region ? kRegionHandSize
+        : (sim.config().prototype ? static_cast<int>(kPrototypeCards.size()) : kHandSize);
     writer.u8(static_cast<std::uint8_t>(hand_size));
     for (int slot = 0; slot < hand_size; ++slot) {
-        const int id = sim.config().prototype ? sim.prototype_card_id(viewer, slot) : me.hand(slot);
-        writer.u16(static_cast<std::uint16_t>(std::max(0, id)));
+        int id = 0;
+        if (region) {
+            id = slot < static_cast<int>(me.region_hand.size()) ? me.region_hand[static_cast<std::size_t>(slot)] : -1;
+        } else {
+            id = sim.config().prototype ? sim.prototype_card_id(viewer, slot) : me.hand(slot);
+        }
+        // 地区战牌堆抽空时手牌槽可以是空的：用 0xFFFF 表示空槽。
+        writer.u16(id < 0 ? static_cast<std::uint16_t>(0xFFFF) : static_cast<std::uint16_t>(id));
     }
 
     for (int p = 0; p < kPlayers; ++p) {
@@ -337,16 +365,24 @@ std::string encode_snapshot(const Sim& sim, int viewer) {
         writer.u8(seconds_until(sim.opening_ticks()));
         writer.u8(seconds_until(me.build_ready_tick));
         writer.u8(static_cast<std::uint8_t>(sim.prototype_resource(viewer)));
-        std::array<const Unit*, kPlayers * 3> squads{};
-        std::size_t count = 0;
-        for (int p = 0; p < kPlayers; ++p) {
-            for (int slot : {0, 1, kPrototypeHeroSlot}) {
-                const Unit* squad = sim.prototype_squad(p, slot);
-                if (squad && object_seen(*squad)) squads[count++] = squad;
+        std::vector<const Unit*> squads;
+        if (sim.config().region_battle) {
+            // 地区战：兵团句柄和手牌槽位解耦，所有在场的兵团都要发。
+            for (int p = 0; p < kPlayers; ++p) {
+                for (const Unit& unit : sim.player(p).units) {
+                    if (unit.hp > 0 && unit.squad_slot >= 0 && object_seen(unit)) squads.push_back(&unit);
+                }
+            }
+        } else {
+            for (int p = 0; p < kPlayers; ++p) {
+                for (int slot : {0, 1, kPrototypeHeroSlot}) {
+                    const Unit* squad = sim.prototype_squad(p, slot);
+                    if (squad && object_seen(*squad)) squads.push_back(squad);
+                }
             }
         }
-        writer.u8(static_cast<std::uint8_t>(count));
-        for (std::size_t i = 0; i < count; ++i) {
+        writer.u8(static_cast<std::uint8_t>(std::min<std::size_t>(squads.size(), 255)));
+        for (std::size_t i = 0; i < squads.size(); ++i) {
             const Unit& squad = *squads[i];
             writer.u16(static_cast<std::uint16_t>(squad.id));
             writer.u8(static_cast<std::uint8_t>(squad.owner));
@@ -388,6 +424,11 @@ std::string encode_snapshot(const Sim& sim, int viewer) {
             for (int x = kPrototypeVisionCell / 2; x < kFieldW; x += kPrototypeVisionCell) {
                 writer.u8(sim.prototype_visible(viewer, x, y) ? 1 : 0);
             }
+        }
+        // 地区战附加：牌堆剩余张数（客户端画「牌堆 N」）。放在最后，旧模式不读这段。
+        if (sim.config().region_battle) {
+            writer.u8(static_cast<std::uint8_t>(
+                std::clamp(sim.region_deck_count(viewer), 0, 255)));
         }
     }
     return writer.take();

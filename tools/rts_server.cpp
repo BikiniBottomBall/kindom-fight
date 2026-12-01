@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -58,6 +59,8 @@ struct Session {
     AiLevel ai_level = AiLevel::Normal;
     std::array<AiBrain, kPlayers> brains{};
     std::vector<int> player_deck;
+    // 地区战：战前交上来的 12 张有序牌库（空 = 用默认推荐牌组）
+    std::vector<int> player_region_deck;
     Alliance player_alliance = Alliance::Vanguard;
     int player_unit = -1;  // 局外 DIY：兵营默认兵种
     bool in_match = false;
@@ -75,11 +78,16 @@ std::vector<int> ai_deck_for(Alliance alliance) {
 // 快速模式：把 30 分钟 / 25 分钟的节奏压成 3 分钟 / 60 秒，方便试玩和验收
 bool fast_mode = false;
 bool prototype_mode = false;
+bool region_mode = false;
+int region_seconds = 6 * 60;
+int region_alliance = -1;
 
 void print_usage() {
     std::printf(
         "用法：kingdom_fight_server [--port N] [--timeout 秒] [--no-ai] [--fast]\n"
-        "                            [--prototype] [--ai-level easy|normal|hard]\n");
+        "                            [--prototype | --region] [--ai-level easy|normal|hard]\n"
+        "                            [--region-owner minor|vanguard|combine|order|swarm]\n"
+        "                            [--region-seconds 30..3600]\n");
 }
 
 void send(wire::Msg msg, const std::string& payload, Client& client) {
@@ -92,6 +100,7 @@ void start_match(Session& session, Client& client, bool use_ai, Clock::time_poin
     match_counter = match_counter * 1664525u + 1013904223u;
     MatchConfig config;
     config.prototype = prototype_mode;
+    config.region_battle = region_mode;
     if (prototype_mode) {
         config.match_seconds = 6 * 60;  // 重开复用地图，便于比较开局。
     } else {
@@ -111,9 +120,18 @@ void start_match(Session& session, Client& client, bool use_ai, Clock::time_poin
         while (next == static_cast<int>(session.player_alliance)) ++next;
         factions[static_cast<std::size_t>(p)] = static_cast<Alliance>(next++);
     }
+    if (region_mode) {
+        config.match_seconds = region_seconds;
+        for (int p = 0; p < kPlayers; ++p) {
+            if (static_cast<int>(factions[p]) == region_alliance) config.region_owner = p;
+        }
+    }
 
     std::array<std::vector<int>, kPlayers> decks;
-    if (!prototype_mode) {
+    if (region_mode) {
+        // 有序牌库从构筑界面提交；AI 用默认牌组（sim.start 里填）。
+        decks[0] = session.player_region_deck;
+    } else if (!prototype_mode) {
         decks[0] = session.player_deck;
         for (int p = 1; p < kPlayers; ++p) {
             decks[static_cast<std::size_t>(p)] = ai_deck_for(factions[static_cast<std::size_t>(p)]);
@@ -163,6 +181,27 @@ int main(int argc, char** argv) {
             fast_mode = true;
         } else if (arg == "--prototype") {
             prototype_mode = true;
+        } else if (arg == "--region") {
+            prototype_mode = region_mode = true;
+        } else if (arg == "--region-owner" && i + 1 < argc) {
+            const std::string owner = argv[++i];
+            const std::array<std::string, 5> names{"minor", "vanguard", "combine", "order", "swarm"};
+            const auto found = std::find(names.begin(), names.end(), owner);
+            if (found == names.end()) {
+                std::fprintf(stderr, "[rts] 未知地区守方：%s\n", owner.c_str());
+                return 2;
+            }
+            region_alliance = static_cast<int>(found - names.begin()) - 1;
+            prototype_mode = region_mode = true;
+        } else if (arg == "--region-seconds" && i + 1 < argc) {
+            const std::string duration = argv[++i];
+            const char* end = duration.data() + duration.size();
+            const auto parsed = std::from_chars(duration.data(), end, region_seconds);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || region_seconds < 30 || region_seconds > 3600) {
+                std::fprintf(stderr, "[rts] 地区战时限必须为 30..3600 秒\n");
+                return 2;
+            }
+            prototype_mode = region_mode = true;
         } else if (arg == "--ai-level" && i + 1 < argc) {
             // 以前这个参数没实现，未知参数又被静默忽略 —— demo.ps1 -AiLevel hard 其实是空转，
             // 一直在跑 Normal。现在真接上，并且写错值直接报错。
@@ -250,9 +289,10 @@ int main(int argc, char** argv) {
                     Client& client = inserted.first->second;
 
                     send(wire::Msg::S2C_Welcome,
-                         wire::encode_welcome(0, kPlayers - 1, 1, kBuildStamp, prototype_mode), client);
+                         wire::encode_welcome(0, kPlayers - 1, 1, kBuildStamp, prototype_mode, region_mode), client);
     std::printf("[rts] build=%s\n", kBuildStamp);
-                    send(wire::Msg::S2C_CardPool, wire::encode_card_pool(prototype_mode), client);
+                    send(wire::Msg::S2C_CardPool,
+                         wire::encode_card_pool(prototype_mode, region_mode), client);
                         send(wire::Msg::S2C_UnitTable, wire::encode_unit_table(), client);
                     std::printf("[rts] 客户端接入 (fd=%lld)\n", static_cast<long long>(handle));
                     std::fflush(stdout);
@@ -317,17 +357,37 @@ int main(int argc, char** argv) {
                             break;
                         }
                         case wire::Msg::C2S_PrototypeStart: {
-                            if (!prototype_mode || frame.payload.size() != 1) break;
+                            // 旧格式：u8 alliance。地区战扩展：u8 alliance + u8 count + u16×count
+                            // （有序牌库，抽牌按这个顺序）。两种格式都能接。
+                            if (!prototype_mode || frame.payload.empty()) break;
                             const auto alliance = static_cast<std::uint8_t>(frame.payload[0]);
                             if (alliance >= static_cast<std::uint8_t>(Alliance::Count)) {
                                 send(wire::Msg::S2C_Error, wire::encode_error("bad alliance"), client);
                                 break;
+                            }
+                            std::vector<int> submitted_deck;
+                            if (frame.payload.size() > 1) {
+                                const auto count = static_cast<std::uint8_t>(frame.payload[1]);
+                                if (frame.payload.size() != 2u + 2u * count) {
+                                    send(wire::Msg::S2C_Error, wire::encode_error("bad region deck"), client);
+                                    break;
+                                }
+                                for (int i = 0; i < count; ++i) {
+                                    const auto hi = static_cast<std::uint8_t>(frame.payload[2 + i * 2]);
+                                    const auto lo = static_cast<std::uint8_t>(frame.payload[3 + i * 2]);
+                                    submitted_deck.push_back((static_cast<int>(hi) << 8) | lo);
+                                }
+                                if (!Sim::valid_region_deck(submitted_deck)) {
+                                    send(wire::Msg::S2C_Error, wire::encode_error("bad region deck"), client);
+                                    break;
+                                }
                             }
                             if (owner_handle != kInvalidSocket) {
                                 send(wire::Msg::S2C_Error, wire::encode_error("table busy, try later"), client);
                                 break;
                             }
                             session.player_alliance = static_cast<Alliance>(alliance);
+                            if (region_mode) session.player_region_deck = submitted_deck;
                             client.in_match = true;
                             owner_handle = event.handle;
                             start_match(session, client, use_ai, next_tick);

@@ -61,6 +61,9 @@ struct PlayerState {
     bool eliminated = false;
 
     std::vector<int> rotation;  // 6 张卡的循环队列；手牌 = 前 4 张
+    // 地区战专用：抽牌堆（front = 下一张）+ 手牌（kRegionHandSize 槽，-1 = 空槽）
+    std::vector<int> region_deck;
+    std::vector<int> region_hand;
     std::vector<Unit> units;
     std::vector<Building> buildings;
     // 开局有 kTowersPerPlayer 座，之后可以用「防御塔」卡继续盖，所以是动态数组
@@ -177,6 +180,10 @@ public:
     [[nodiscard]] int prototype_card_id(int player, int slot) const;
     [[nodiscard]] const Unit* prototype_squad(int player, int slot) const;
     PlayResult order_prototype_squad(int player, int slot, SquadOrder order, int x, int y);
+    // 地区战：手牌/牌堆与兵团句柄。句子不跟手牌槽位绑定，牌补进来也不影响已部署的兵团。
+    [[nodiscard]] int region_deck_count(int player) const;
+    [[nodiscard]] std::vector<int> prototype_squad_slots(int player) const;
+    [[nodiscard]] static bool valid_region_deck(const std::vector<int>& deck);
     PlayResult build_prototype_support(int player, PrototypeBuild build, int x, int y);
     PlayResult offer_prototype_truce(int player, int partner);
     [[nodiscard]] int prototype_ally(int player) const;
@@ -225,6 +232,7 @@ public:
     [[nodiscard]] int towers_lost(int p) const;
     // 基地是否"裸露"：一座完工的塔都没有。塔现在只能靠塔卡建，开局就是裸露状态。
     [[nodiscard]] bool base_exposed(int p) const {
+        if (config_.region_battle) return false;
         for (const auto& tower : player(p).towers) {
             if (tower.complete() && tower.hp > 0 &&
                 (!config_.prototype || tower.kind == TowerKind::Frontline)) return false;
@@ -251,6 +259,13 @@ private:
     void reset_towers(int p);
     void tick_production(int p);
     void tick_nodes();
+    void tick_region_objectives();
+    void tick_node_guard(ResourceNode& node);
+    void eliminate(int player);
+    // 地区战的出牌：手牌槽 -> 卡 -> 结算 -> 从牌堆顶补一张。
+    PlayResult play_region_card(int player, int slot, int x, int y);
+    [[nodiscard]] int draw_region_card(PlayerState& state) const;
+    void return_region_card(PlayerState& state, int card_id) const;
     // 行军流场：每个玩家一张"到最近敌方基地"的 BFS 距离图，每 20 tick 重建。
     // 大地图 + 有机地形下，靠墙滑行会卡在湖湾里，必须有张图指路。
     // 领地：每格记录归属（-1 = 中立），塔/建筑只能盖在自家领地上
