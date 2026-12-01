@@ -17,8 +17,8 @@ extends ColorRect
 const SHADER_PATH := "res://shaders/post_fx.gdshader"
 const CFG_PATH := "user://post_fx.cfg"
 
-# 预设。数值和 out/style_preview.py 里的 VARIANTS 一一对应，
-# 离线预览调好的值直接抄进来就行。
+# 预设与 tools/style_preview.py 的 PRESETS 一一对应。
+# 调整数值时同步更新离线预览工具。
 const PRESETS := {
 	"off": {
 		"exposure": 1.0, "contrast": 1.0, "saturation": 1.0,
@@ -182,8 +182,19 @@ func _load_cfg() -> void:
 		var value: Variant = cfg.get_value("post_fx", key, params[key])
 		if params[key] is Color and value is Color:
 			_set_param(key, value)
-		elif params[key] is float and (value is float or value is int) and is_finite(float(value)):
-			_set_param(key, float(value))
+		elif params[key] is float and (value is float or value is int):
+			var number := float(value)
+			if _is_cfg_number_in_range(key, number):
+				_set_param(key, number)
+
+
+func _is_cfg_number_in_range(key: String, value: float) -> bool:
+	if key == "focus_y":
+		return value >= 0.0 and value <= 1.0
+	for entry in SLIDERS:
+		if entry[0] == key:
+			return value >= entry[2] and value <= entry[3]
+	return false
 
 
 func reset_to_default() -> void:
