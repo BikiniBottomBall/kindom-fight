@@ -10,6 +10,7 @@ extends ColorRect
 ## 命令行：
 ##   --nofx    完全不挂这个层
 ##   --fxtune  启动就显示调参面板
+##   --fxpreset=NAME  启动时用指定预设
 ##
 ## 参数存 user://post_fx.cfg，下次启动自动恢复。
 
@@ -92,24 +93,28 @@ func _ready() -> void:
 	var shader := load(SHADER_PATH) as Shader
 	if shader == null:
 		push_error("[post_fx] 着色器加载失败：%s" % SHADER_PATH)
+		hide()
+		set_process(false)
+		set_process_unhandled_input(false)
 		return
 	mat = ShaderMaterial.new()
 	mat.shader = shader
 	material = mat
 
 	# 命令行 --fxpreset=NAME 可以临时换一档，方便 A/B 对比。
-	var preset := DEFAULT_PRESET
-	for arg in OS.get_cmdline_user_args():
+	var args := OS.get_cmdline_user_args()
+	var preset := ""
+	for arg in args:
 		if arg.begins_with("--fxpreset="):
-			var wanted := arg.split("=", true, 1)[1]
+			var wanted := arg.trim_prefix("--fxpreset=")
 			if PRESETS.has(wanted):
 				preset = wanted
-	_apply_preset(preset, false)
-	if not _load_cfg():
-		_recall(preset)
+	_apply_preset(DEFAULT_PRESET if preset.is_empty() else preset, false)
+	if preset.is_empty():
+		_load_cfg()
 
 	_build_panel()
-	panel.visible = OS.get_cmdline_user_args().has("--fxtune")
+	panel.visible = args.has("--fxtune")
 
 
 func _process(delta: float) -> void:
@@ -141,10 +146,6 @@ func _apply_preset(preset_name: String, do_save := true) -> void:
 		_save_cfg()
 
 
-func _recall(preset_name: String) -> void:
-	params = PRESETS[preset_name].duplicate(true)
-
-
 func _set_param(key: String, value: Variant) -> void:
 	params[key] = value
 	if mat != null:
@@ -153,11 +154,14 @@ func _set_param(key: String, value: Variant) -> void:
 
 
 func _sync_widget(key: String) -> void:
-	if _slider_map.has(key) and params.has(key):
-		var slider: HSlider = _slider_map[key]
-		if not is_equal_approx(slider.value, float(params[key])):
-			slider.set_value_no_signal(float(params[key]))
-	if _color_map.has(key) and params.has(key):
+	if _slider_map.has(key):
+		var slider: HSlider = _slider_map[key].slider
+		var value_label: Label = _slider_map[key].label
+		var value := float(params[key])
+		slider.set_value_no_signal(value)
+		var format := "%.3f" if slider.step < 0.01 else "%.2f"
+		value_label.text = format % value
+	if _color_map.has(key):
 		var picker: ColorPickerButton = _color_map[key]
 		if picker.color != params[key]:
 			picker.color = params[key]
@@ -170,13 +174,16 @@ func _save_cfg() -> void:
 	cfg.save(CFG_PATH)
 
 
-func _load_cfg() -> bool:
+func _load_cfg() -> void:
 	var cfg := ConfigFile.new()
-	if cfg.load(CFG_PATH) != OK:
-		return false
-	for key in cfg.get_section_keys("post_fx"):
-		_set_param(key, cfg.get_value("post_fx", key))
-	return true
+	if cfg.load(CFG_PATH) != OK or not cfg.has_section("post_fx"):
+		return
+	for key in params:
+		var value: Variant = cfg.get_value("post_fx", key, params[key])
+		if params[key] is Color and value is Color:
+			_set_param(key, value)
+		elif params[key] is float and (value is float or value is int) and is_finite(float(value)):
+			_set_param(key, float(value))
 
 
 func reset_to_default() -> void:
@@ -270,17 +277,16 @@ func _add_slider(parent: VBoxContainer, key: String, label_text: String,
 	slider.step = stepv
 	slider.custom_minimum_size = Vector2(140, 16)
 	slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	slider.value = float(params.get(key, minv))
 	slider.value_changed.connect(func(v: float) -> void: _set_param(key, v))
 	row.add_child(slider)
 
-	var value_label := _mk_label("%.2f" % float(params.get(key, minv)), Color(0.98, 0.82, 0.45), 11)
+	var value_label := _mk_label("", Color(0.98, 0.82, 0.45), 11)
 	value_label.custom_minimum_size = Vector2(46, 0)
 	row.add_child(value_label)
-	slider.value_changed.connect(func(v: float) -> void: value_label.text = "%.2f" % v)
 
 	parent.add_child(row)
-	_slider_map[key] = slider
+	_slider_map[key] = {"slider": slider, "label": value_label}
+	_sync_widget(key)
 
 
 func _add_color(parent: VBoxContainer, key: String, label_text: String) -> void:

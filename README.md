@@ -171,6 +171,30 @@ godot --path client/godot -- --show-growth                   # 直接看成长�
 godot --path client/godot -- --show-result                   # 直接看结算页
 ```
 
+### 战场后处理
+
+战场有 `off`、`retro_crisp`、`cinematic` 和 `cinderwatch` 四档。首次启动使用 `retro_crisp`。
+**F8** 开关效果，**F9** 开关调参面板。底部 HUD 在后处理之后绘制，保持原样。
+
+直接启动 Godot 客户端时，可以在 `--` 后指定后处理选项。
+
+```powershell
+godot --path client/godot -- --fxpreset=cinematic --fxtune
+godot --path client/godot -- --nofx
+```
+
+`--fxpreset=NAME` 临时使用指定档位，优先于 `user://post_fx.cfg`。省略档位或档位无效时，客户端优先读取已保存的配置。`--fxtune` 启动时打开调参面板。`--nofx` 优先级最高，启动时跳过整个后处理层。面板里的预设按钮和保存按钮会写入配置。
+
+在仓库根目录运行以下命令，可以用 CPU 预览同一张图的四档效果。
+
+```powershell
+python -m pip install numpy Pillow
+python tools/style_preview.py
+python tools/style_preview.py --input "my shots/battle.png" --output-dir "out/my preview"
+```
+
+默认读取 `docs/screenshots/battle.png`，输出到 `out/style`。结果包括四张原尺寸 PNG、`comparison.png` 对比图和 `detail_1to1.png` 原尺寸裁切。预览会处理整张输入图，并用固定种子近似 GPU 颗粒。底部 HUD 的实际效果以 Godot 渲染为准。
+
 ## 已知限制
 
 - 工程兵只清森林/岩石，**不会填水**，也不会规划路线（就近清）。

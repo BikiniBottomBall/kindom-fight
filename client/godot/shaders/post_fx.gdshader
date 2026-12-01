@@ -58,10 +58,6 @@ float hash12(vec2 p) {
 	return fract((p3.x + p3.y) * p3.z);
 }
 
-float smoothstep01(float e0, float e1, float x) {
-	return smoothstep(e0, e1, x);
-}
-
 float coc(float y01) {
 	float d = abs(y01 - focus_y);
 	return clamp((d - focus_band) / max(1e-4, 0.5 - focus_band), 0.0, 1.0) * dof_px;
@@ -106,8 +102,8 @@ void fragment() {
 	lum = clamp(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
 
 	// ---- 分离调色 ----
-	float s_mask = 1.0 - smoothstep(0.0, shadow_reach, lum);
-	float h_mask = smoothstep(hl_start, 1.0, lum);
+	float s_mask = shadow_reach > 0.0 ? 1.0 - smoothstep(0.0, shadow_reach, lum) : 0.0;
+	float h_mask = hl_start < 1.0 ? smoothstep(hl_start, 1.0, lum) : 0.0;
 	c *= mix(vec3(1.0), shadow_mul, s_mask);
 	c *= mix(vec3(1.0), highlight_mul, h_mask);
 
@@ -116,7 +112,7 @@ void fragment() {
 
 	// ---- 暗角 ----
 	vec2 q = (SCREEN_UV - 0.5) * vec2(1.0, 0.92);
-	float vig = smoothstep(0.9, 0.3, length(q) * 1.25);
+	float vig = 1.0 - smoothstep(0.3, 0.9, length(q) * 1.25);
 	c *= mix(1.0 - vignette, 1.0, vig);
 
 	c = clamp(c, 0.0, 1.0);
