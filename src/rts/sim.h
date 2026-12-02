@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "rts/region.h"
 #include "rts/terrain.h"
 #include "rts/types.h"
 
@@ -61,9 +62,6 @@ struct PlayerState {
     bool eliminated = false;
 
     std::vector<int> rotation;  // 6 张卡的循环队列；手牌 = 前 4 张
-    // 地区战专用：抽牌堆（front = 下一张）+ 手牌（kRegionHandSize 槽，-1 = 空槽）
-    std::vector<int> region_deck;
-    std::vector<int> region_hand;
     std::vector<Unit> units;
     std::vector<Building> buildings;
     // 开局有 kTowersPerPlayer 座，之后可以用「防御塔」卡继续盖，所以是动态数组
@@ -183,7 +181,15 @@ public:
     // 地区战：手牌/牌堆与兵团句柄。句子不跟手牌槽位绑定，牌补进来也不影响已部署的兵团。
     [[nodiscard]] int region_deck_count(int player) const;
     [[nodiscard]] std::vector<int> prototype_squad_slots(int player) const;
-    [[nodiscard]] static bool valid_region_deck(const std::vector<int>& deck);
+    // 地区争夺的权威状态（占领 / 经济 / 牌库 / 进化）都在这一个模块里。
+    [[nodiscard]] const Region& region() const { return region_; }
+    [[nodiscard]] const RegionState& region_state(int player) const { return region_.state(player); }
+    [[nodiscard]] int region_ap(int player) const { return region_.ap(player); }
+    [[nodiscard]] int region_ap_cap(int player) const { return region_.ap_cap(player); }
+    [[nodiscard]] int region_territory(int player) const {
+        return region_.state(player).territory;
+    }
+    [[nodiscard]] int region_earned(int player) const { return region_.state(player).earned; }
     PlayResult build_prototype_support(int player, PrototypeBuild build, int x, int y);
     PlayResult offer_prototype_truce(int player, int partner);
     [[nodiscard]] int prototype_ally(int player) const;
@@ -263,13 +269,12 @@ private:
     void reset_towers(int p);
     void tick_production(int p);
     void tick_nodes();
-    void tick_region_objectives();
     void tick_node_guard(ResourceNode& node);
     void eliminate(int player);
     // 地区战的出牌：手牌槽 -> 卡 -> 结算 -> 从牌堆顶补一张。
     PlayResult play_region_card(int player, int slot, int x, int y);
-    [[nodiscard]] int draw_region_card(PlayerState& state) const;
-    void return_region_card(PlayerState& state, int card_id) const;
+    // 地区战箭塔：2 AP，一个己方区域一座，12 秒单体施工。
+    PlayResult build_region_arrow_tower(int player, int x, int y);
     // 行军流场：每个玩家一张"到最近敌方基地"的 BFS 距离图，每 20 tick 重建。
     // 大地图 + 有机地形下，靠墙滑行会卡在湖湾里，必须有张图指路。
     // 领地：每格记录归属（-1 = 中立），塔/建筑只能盖在自家领地上
@@ -328,6 +333,8 @@ private:
 
     MatchConfig config_{};
     Terrain terrain_{};
+    Region region_{};
+    friend class Region;
     std::vector<ResourceNode> nodes_;
     Weather weather_ = Weather::Clear;
     int weather_until_ = 0;

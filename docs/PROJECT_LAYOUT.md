@@ -6,16 +6,17 @@
 Cpp_Game_ Work/
 ├─ src/                     服务端 + 模拟内核（纯 C++20，无第三方依赖）
 │  ├─ rts/                  实时对局：模拟、卡牌、地形、AI、协议
-│  │  ├─ types.h            **所有可调数值**：单位表、资源产出、卡牌定义、常量
-│  │  ├─ sim.cpp/.h         权威模拟：移动、战斗、占点、建造、成长树、协议快照
-│  │  ├─ cards.cpp          卡池 / 单位数值 / 升级表
+│  │  ├─ types.h            单位、建筑、资源点等模拟类型
+│  │  ├─ region.cpp/.h      地区争夺的占领、行动点、牌库和进化
+│  │  ├─ sim.cpp/.h         权威模拟、移动、战斗和建造
+│  │  ├─ cards.cpp          卡牌与单位基础数值
 │  │  ├─ terrain.cpp/.h     地图生成（秘密森林 / 双河 / 火山口）+ 连通性保证
-│  │  ├─ ai.cpp             内置 AI（建造、升塔、升级、法术、总部支援）
+│  │  ├─ ai.cpp             内置 AI（占点、出兵、建造、进化、攻打敌方核心）
 │  │  └─ wire.cpp/.h        二进制协议编解码
 │  ├─ net/                  socket / poller / 拆包
 │  └─ (旧回合制代码，可忽略)
 ├─ tools/                   开发与运维脚本
-│  ├─ rts_server.cpp        服务端入口（--port / --fast / --no-ai / --prototype）
+│  ├─ rts_server.cpp        地区争夺服务端入口（--port / --no-ai / --region-seconds）
 │  ├─ rts_bench.cpp         批量对局跑分（平衡性/节奏回归）
 │  ├─ serve_wsl.sh          WSL 里编译 + 启动
 │  ├─ gen_sfx.py            生成客户端 WAV 音效
@@ -23,20 +24,20 @@ Cpp_Game_ Work/
 │  ├─ speed_probe.cpp       量单位真实移速（排查速度和表里不一致）
 │  └─ smoke_rts.py          协议级冒烟测试
 ├─ client/godot/            Godot 4 表现层（只负责画和发意图，不含规则）
-│  ├─ scripts/main.gd       总控：连服务器、界面、手牌、成长树、拆除、--uitest
 │  ├─ scripts/board.gd      镜头交互、坐标换算、战术标记与标签
 │  ├─ scripts/battlefield_3d.gd   45° 正交相机、地形、模型与建筑拾取
 │  ├─ scripts/battle_models.gd   低模兵种、建筑、基地和据点
-│  ├─ scripts/prototype_panel.gd  原型面板：兵团牌 / 建造 / 下令 / 盟约
+│  ├─ scripts/region_rules.gd    地区争夺显示和放置预检
+│  ├─ scripts/snapshot_parser.gd  对局快照解码
 │  ├─ scripts/card_view.gd  卡牌自绘控件 + 抽牌/出牌动画
 │  ├─ scripts/ui_style.gd   2D 界面面板和按钮样式
 │  ├─ scripts/kf_net.gd     网络（收发帧、断线重连）
 │  ├─ assets/sfx/           客户端音效
 │  └─ tests/                协议、快照与战场投影测试
-├─ tests/                   C++ 单测（149 个，包含模拟、协议、地形与地区战）
+├─ tests/                   C++ 单测（包含模拟、协议、地形与地区战）
 ├─ docs/                    设计文档 + ADR + 截图
 ├─ build*/                  编译产物（已 gitignore）
-└─ run-demo.cmd / demo.ps1  一键启动（本机服务端 + Godot 客户端；--prototype 进兵团原型）
+└─ run-demo.cmd / demo.ps1  一键启动地区争夺（本机服务端 + Godot 客户端）
 ```
 
 ## 我要改 X，该动哪里？
@@ -44,17 +45,12 @@ Cpp_Game_ Work/
 | 想改的东西 | 位置 |
 |---|---|
 | 单位血量/伤害/速度/造价 | `src/rts/cards.cpp` 的 `kUnitStats` |
-| 资源产出速度 | `src/rts/sim.cpp` 顶部的 `kBase*Ticks` / `kDepotTicks` … |
-| 卡牌名称/费用/效果 | `src/rts/cards.cpp` 的 `kCards`（id 0~39，每家 10 张） |
-| 成长树节点/价格 | `src/rts/cards.cpp` 的 `kTreeNodes`（取用 `tree_node(TreeNode)` / `upgrade_cost_for`） |
+| 据点经济、固定牌库和进化条件 | `src/rts/region.cpp` 与 `src/rts/region.h` |
+| 地区争夺卡牌显示与进化说明 | `client/godot/scripts/region_rules.gd` |
 | 地图形状/森林密度 | `src/rts/terrain.cpp`（`variant == 0` 是「秘密森林」） |
-| AI 行为 | `src/rts/ai.cpp`（建造顺序、升塔、升级、法术、总部支援） |
-| 建筑数量上限公式 | `Sim::building_cap` |
-| 建造时间/工程兵加成 | `types.h` 的 `kBuildTicks` / `kEngineerBuildBonus` |
-| 界面布局 / 文案 | `client/godot/scripts/main.gd` |
+| AI 行为 | `src/rts/ai.cpp`（占领、造塔、进化和攻打核心） |
+| 界面布局 | `client/godot/scenes/Main.tscn` 及该场景加载的脚本 |
 | 镜头输入和战术标记 | `client/godot/scripts/board.gd` |
-| 原型模式规则（资源/兵团/命令/据点/盟约） | `src/rts/sim.cpp` 的 `prototype_*` + `types.h` 的 `kPrototype*` |
-| 原型面板按钮排布 | `client/godot/scripts/prototype_panel.gd` |
 | 音效/音乐 | 见下面「音频」一节 |
 | 地形色彩与摆件 | `client/godot/scripts/battlefield_3d.gd` |
 | 兵种和建筑低模 | `client/godot/scripts/battle_models.gd` |
@@ -71,9 +67,9 @@ Cpp_Game_ Work/
 ## 常用命令
 
 ```powershell
-# 一键（服务端 + 客户端；加 --prototype 进卡牌兵团原型）
+# 一键启动地区争夺
 .\run-demo.cmd
-.\run-demo.cmd --prototype 9700
+.\run-demo.cmd 9701
 
 # 单跑客户端
 godot --path client/godot

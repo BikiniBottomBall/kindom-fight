@@ -255,6 +255,7 @@ const char* to_string(NodeKind kind) {
         case NodeKind::Outpost: return "outpost";
         case NodeKind::RegionObjective: return "region_objective";
         case NodeKind::HomeOutpost:     return "home_outpost";
+        case NodeKind::RegionResource:  return "region_resource";
         case NodeKind::Count:    break;
     }
     return "unknown";

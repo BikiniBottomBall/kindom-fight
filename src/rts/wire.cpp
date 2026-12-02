@@ -103,7 +103,7 @@ std::string encode_welcome(int player, int ai_players, int human_players,
     // 地区战是 12 张牌库 / 5 张起手；主线和旧原型保持原来的 8 / 4。
     writer.u8(static_cast<std::uint8_t>(region_battle ? kRegionDeckSize : kDeckSize));
     writer.u8(static_cast<std::uint8_t>(region_battle ? kRegionHandSize : kHandSize));
-    writer.u8(static_cast<std::uint8_t>(kCardCount));
+    writer.u8(static_cast<std::uint8_t>(region_battle ? 2 : kCardCount));
     writer.text(build_stamp);  // 编译时间戳：一眼看出跑的是不是最新构建
     if (prototype) writer.u8(region_battle ? 2 : 1);
     return writer.take();
@@ -112,17 +112,18 @@ std::string encode_welcome(int player, int ai_players, int human_players,
 std::string encode_card_pool(bool prototype, bool region) {
     Writer writer;
     if (region) {
-        // 地区战只发可入牌库的卡（兵团 + 一次性战术），建筑仍走独立建造栏。
-        writer.u16(static_cast<std::uint16_t>(kRegionDeckPool.size()));
-        for (const int id : kRegionDeckPool) {
+        // 地区争夺只有两种兵团牌：长矛（1 AP）与弓手（2 AP）。
+        // 牌库固定 3+3；客户端只展示这两张，不再发旧的 12 张构筑池。
+        writer.u16(2);
+        for (const int id : {kPrototypeSpearCard, kPrototypeArcherCard}) {
             const CardDef& def = prototype_card_def(id);
             writer.u16(static_cast<std::uint16_t>(def.id));
             writer.u8(static_cast<std::uint8_t>(def.alliance));
             writer.u8(static_cast<std::uint8_t>(def.kind));
-            writer.u16(static_cast<std::uint16_t>(def.cost_manpower));
-            writer.u16(static_cast<std::uint16_t>(def.cost_materiel));
-            writer.u16(static_cast<std::uint16_t>(prototype_card_cost(id)));
-            writer.u16(static_cast<std::uint16_t>(def.cost_tech));
+            writer.u16(0);
+            writer.u16(0);
+            writer.u16(static_cast<std::uint16_t>(region_ap_cost(id)));
+            writer.u16(0);
             writer.u16(static_cast<std::uint16_t>(def.radius));
             writer.u8(255);
             writer.u8(static_cast<std::uint8_t>(def.spell));
@@ -157,11 +158,13 @@ std::string encode_map(const Sim& sim) {
     writer.u16(static_cast<std::uint16_t>(kCols));
     writer.u16(static_cast<std::uint16_t>(kRows));
     writer.u16(static_cast<std::uint16_t>(kTileSize));
-    // 每家的基地满血（先锋军团 +30%，所以不能只发一个数）
+    // 每家的基地满血（地区战四家完全一致；旧模式先锋 +30%）
     for (int p = 0; p < kPlayers; ++p) {
-        writer.u16(clamp_u16(sim.player(p).alliance == Alliance::Vanguard
-                                 ? kBaseHp * kVanguardHpPercent / 100
-                                 : kBaseHp));
+        writer.u16(clamp_u16(sim.config().region_battle
+                                 ? kBaseHp
+                                 : (sim.player(p).alliance == Alliance::Vanguard
+                                        ? kBaseHp * kVanguardHpPercent / 100
+                                        : kBaseHp)));
     }
     for (int p = 0; p < kPlayers; ++p) {
         const Point base = sim.base_position(p);
@@ -206,7 +209,7 @@ std::string encode_snapshot(const Sim& sim, int viewer) {
     for (int slot = 0; slot < hand_size; ++slot) {
         int id = 0;
         if (region) {
-            id = slot < static_cast<int>(me.region_hand.size()) ? me.region_hand[static_cast<std::size_t>(slot)] : -1;
+            id = sim.region_state(viewer).hand[static_cast<std::size_t>(slot)];
         } else {
             id = sim.config().prototype ? sim.prototype_card_id(viewer, slot) : me.hand(slot);
         }
@@ -429,6 +432,18 @@ std::string encode_snapshot(const Sim& sim, int viewer) {
         if (sim.config().region_battle) {
             writer.u8(static_cast<std::uint8_t>(
                 std::clamp(sim.region_deck_count(viewer), 0, 255)));
+            // 地区战扩展块（版本 1，8 字节）：AP 仍走上面的 prototype.resource/capacity，
+            // 这里只发领地、进化资源、粘性解锁与形态。两个 u16 沿用 Writer 的大端。
+            const RegionState& region_state = sim.region_state(viewer);
+            writer.u8(kRegionSnapshotVersion);
+            writer.u8(static_cast<std::uint8_t>(
+                std::clamp(region_state.territory, 0, 255)));
+            writer.u16(static_cast<std::uint16_t>(
+                std::clamp(region_state.evolution, 0, 0xFFFF)));
+            writer.u16(static_cast<std::uint16_t>(
+                std::clamp(region_state.earned, 0, 0xFFFF)));
+            writer.u8(region_unlock_flags(region_state));
+            writer.u8(region_forms_byte(region_state));
         }
     }
     return writer.take();

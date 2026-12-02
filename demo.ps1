@@ -16,15 +16,12 @@
 # there is no BOM, which corrupts any non-ASCII byte and breaks parsing -- and a
 # mangled comment can even swallow the next line.
 param(
+    [ValidateRange(1, 65535)]
     [int]$Port = 9700,
     [ValidateSet("easy", "normal", "hard")]
     [string]$AiLevel = "normal",
     [string]$Godot = "D:\steam\steamapps\common\Godot Engine\godot.windows.opt.tools.64.exe",
     [switch]$Fast,
-    [switch]$Prototype,
-    [switch]$Region,
-    [ValidateSet("minor", "vanguard", "combine", "order", "swarm")]
-    [string]$RegionOwner = "minor",
     [ValidateRange(30, 3600)]
     [int]$RegionSeconds = 360,
     [switch]$Wsl
@@ -33,6 +30,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $serverExe = Join-Path $root 'build\bin\kingdom_fight_server.exe'
+$sourceStamp = "$serverExe.sources"
 $buildScript = Join-Path $root 'build.ps1'
 
 function Fail([string]$message) {
@@ -44,11 +42,25 @@ if (-not (Test-Path $Godot)) {
     Fail "Godot not found: $Godot`nPass it explicitly: .\demo.ps1 -Godot <path-to-godot.exe>"
 }
 
-# ---- 1) server: build if missing, then start it ---------------------------
-$serverArgs = @("--port", "$Port", "--ai-level", $AiLevel)
+function Test-ServerPort {
+    $probe = New-Object System.Net.Sockets.TcpClient
+    try {
+        $probe.Connect('127.0.0.1', $Port)
+        return $true
+    } catch [System.Net.Sockets.SocketException] {
+        return $false
+    } finally {
+        $probe.Dispose()
+    }
+}
+
+if (Test-ServerPort) {
+    Fail "[demo] Port $Port already has a listener. Close the existing game or pass -Port <another-port>."
+}
+
+# ---- 1) server: build from the current sources, then start it -------------
+$serverArgs = @("--port", "$Port", "--ai-level", $AiLevel, "--region-seconds", "$RegionSeconds")
 if ($Fast) { $serverArgs += "--fast" }
-if ($Region) { $serverArgs += @("--region", "--region-owner", $RegionOwner, "--region-seconds", "$RegionSeconds") }
-elseif ($Prototype) { $serverArgs += "--prototype" }
 
 if ($Wsl) {
     # Legacy path: build + run inside WSL (uses the real epoll backend).
@@ -60,19 +72,27 @@ if ($Wsl) {
         -ArgumentList @("bash", "-lc", ('"{0}"' -f $wslCommand)) `
         -PassThru -NoNewWindow
 } else {
-    $serverBinary = Get-Item -LiteralPath $serverExe -ErrorAction SilentlyContinue
-    $serverSources = Get-ChildItem -LiteralPath (Join-Path $root 'src') -Recurse -File -Include '*.cpp', '*.h'
-    $serverSources += Get-Item -LiteralPath (Join-Path $root 'tools\rts_server.cpp')
-    if (-not $serverBinary -or ($serverSources | Where-Object LastWriteTime -gt $serverBinary.LastWriteTime)) {
+    $sourceDirs = @('src\rts', 'src\net', 'src\common') | ForEach-Object { Join-Path $root $_ }
+    $serverSources = Get-ChildItem -LiteralPath $sourceDirs -Recurse -File -Include '*.cpp', '*.h'
+    $serverSources += Get-Item -LiteralPath (Join-Path $root 'tools\rts_server.cpp'), $buildScript
+    $sourceHashes = $serverSources | Sort-Object FullName | ForEach-Object {
+        '{0} {1}' -f (Get-FileHash -LiteralPath $_.FullName).Hash, $_.FullName.Substring($root.Length + 1)
+    }
+    $sourceManifest = $sourceHashes -join "`n"
+    $builtFrom = Get-Content -LiteralPath $sourceStamp -Raw -ErrorAction SilentlyContinue
+    $binaryHash = if (Test-Path -LiteralPath $serverExe) { (Get-FileHash -LiteralPath $serverExe).Hash }
+    if (-not $binaryHash -or $builtFrom -cne "$binaryHash`n$sourceManifest") {
         Write-Host "[demo] building an up-to-date server..." -ForegroundColor Cyan
         # Keep GCC temporary files out of Windows user paths with non-ASCII characters.
         $env:TMP = (New-Item -ItemType Directory -Force -Path (Join-Path $root 'build\tmp')).FullName
         $env:TEMP = $env:TMP
         $env:TMPDIR = $env:TMP
-        & powershell -NoProfile -ExecutionPolicy Bypass -File $buildScript build
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $buildScript server
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $serverExe)) {
             Fail "[demo] build did not produce $serverExe"
         }
+        $binaryHash = (Get-FileHash -LiteralPath $serverExe).Hash
+        Set-Content -LiteralPath $sourceStamp -Value "$binaryHash`n$sourceManifest" -Encoding ASCII -NoNewline
     }
     Write-Host "[demo] server: $serverExe $($serverArgs -join ' ')" -ForegroundColor DarkGray
     $server = Start-Process -FilePath $serverExe -ArgumentList $serverArgs -PassThru -NoNewWindow
@@ -82,15 +102,11 @@ if ($Wsl) {
 $ready = $false
 for ($i = 0; $i -lt 100; $i++) {
     if ($server.HasExited) { break }
-    try {
-        $probe = New-Object System.Net.Sockets.TcpClient
-        $probe.Connect('127.0.0.1', $Port)
-        $probe.Close()
+    if ((Test-ServerPort) -and -not $server.HasExited) {
         $ready = $true
         break
-    } catch {
-        Start-Sleep -Milliseconds 100
     }
+    Start-Sleep -Milliseconds 100
 }
 
 if (-not $ready) {
@@ -106,6 +122,7 @@ try {
     $godotArgs = @('--path', ('"{0}"' -f $godotProject), '--', "--port=$Port")
     # The GUI executable can return control to PowerShell before its window closes.
     $client = Start-Process -FilePath $Godot -ArgumentList $godotArgs -WindowStyle Normal -PassThru
+    $null = $client.Handle
     $client.WaitForExit()
     if ($client.ExitCode -ne 0) {
         Fail "[demo] Godot exited with code $($client.ExitCode)."

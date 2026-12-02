@@ -41,7 +41,7 @@ theme_override_font_sizes/font_size = 30
 text = "kingdom_fight —— 表现层
 
 编辑器里看到的是这张占位图：
-战场、HUD、开始页、构筑界面全部由 main.gd 在运行时绘制，编辑器不执行脚本。
+战场、地区战 HUD、开始页和结算全部由 main.gd 在运行时绘制，编辑器不执行脚本。
 
 双击仓库根目录的 run-demo.cmd，会启动本机服务端和游戏。编辑器按 F5 仅启动客户端，需要先有服务端。"
 horizontal_alignment = 1

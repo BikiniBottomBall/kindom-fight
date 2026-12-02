@@ -40,6 +40,7 @@ add_library(kingdom_fight_core STATIC
     src/net/channel.cpp
     src/rts/cards.cpp
     src/rts/terrain.cpp
+    src/rts/region.cpp
     src/rts/sim.cpp
     src/rts/ai.cpp
     src/rts/wire.cpp

@@ -371,3 +371,145 @@ TEST(MatchOverEncodesWinnerAndAllBases) {
     }
     CHECK_EQ(static_cast<int>(reader.remaining()), 0);
 }
+
+TEST(RegionWelcomeAndCardPoolDescribeOneMode) {
+    wire::Reader welcome(wire::encode_welcome(0, 3, 1, "region-1 test", true, true));
+    CHECK_EQ(welcome.u8(), 0);
+    CHECK_EQ(welcome.u8(), 3);
+    CHECK_EQ(welcome.u8(), 1);
+    CHECK_EQ(welcome.u8(), kPlayers);
+    CHECK_EQ(welcome.u8(), kRegionDeckSize);  // 6
+    CHECK_EQ(welcome.u8(), kRegionHandSize);  // 3
+    CHECK_EQ(welcome.u8(), 2);                // 只发长矛 / 弓手两张
+    CHECK_EQ(welcome.text(), std::string("region-1 test"));
+    CHECK_EQ(welcome.u8(), 2);                // mode = 地区争夺
+    CHECK_EQ(welcome.remaining(), 0u);
+
+    wire::Reader pool(wire::encode_card_pool(true, true));
+    CHECK_EQ(pool.u16(), 2);
+    for (int i = 0; i < 2; ++i) {
+        const int id = pool.u16();
+        const int alliance = pool.u8();
+        const int kind = pool.u8();
+        const int manpower = pool.u16();
+        const int materiel = pool.u16();
+        const int ap = pool.u16();
+        const int tech = pool.u16();
+        const int radius = pool.u16();
+        const int building = pool.u8();
+        const int spell = pool.u8();
+        const std::string name = pool.text();
+        CHECK(static_cast<bool>(pool.ok()));
+        CHECK(id == kPrototypeSpearCard || id == kPrototypeArcherCard);
+        CHECK(alliance < static_cast<int>(Alliance::Count));
+        CHECK_EQ(kind, static_cast<int>(CardKind::Unit));
+        CHECK_EQ(manpower, 0);
+        CHECK_EQ(materiel, 0);
+        CHECK_EQ(ap, region_ap_cost(id));
+        CHECK_EQ(tech, 0);
+        CHECK_EQ(building, 255);
+        CHECK_EQ(spell, 0);
+        CHECK(!name.empty());
+        CHECK_EQ(radius, 0);
+    }
+    CHECK_EQ(pool.remaining(), 0u);
+}
+
+TEST(RegionSnapshotCarriesFixedHandAndEightByteExtension) {
+    Sim sim;
+    MatchConfig config;
+    config.prototype = config.region_battle = true;
+    CHECK(sim.start({}, config));
+
+    wire::Reader reader(wire::encode_snapshot(sim, 0));
+    const auto skip = [&](int count) {
+        for (int i = 0; i < count; ++i) (void)reader.u8();
+    };
+
+    CHECK_EQ(reader.u32(), static_cast<std::uint32_t>(sim.tick()));
+    for (int i = 0; i < 6; ++i) (void)reader.u16();  // 资源 / 人力上限 / 领地
+    const int hand_count = reader.u8();
+    CHECK_EQ(hand_count, kRegionHandSize);
+    for (int i = 0; i < hand_count; ++i) {
+        const int card = reader.u16();
+        CHECK(card == kPrototypeSpearCard || card == kPrototypeArcherCard);
+    }
+    for (int i = 0; i < kPlayers; ++i) CHECK_EQ(reader.u16(), kBaseHp);
+
+    skip(reader.u8() * 12);   // towers
+    skip(reader.u16() * 13);  // units
+    skip(reader.u8() * 16);   // buildings
+    skip(reader.u8() * 9);    // effects
+
+    (void)reader.u8();   // phase
+    (void)reader.u16();  // remaining
+    (void)reader.u8();   // alive
+    (void)reader.u8();   // weather
+    (void)reader.u8();   // day phase
+    (void)reader.u8();   // hq state
+    (void)reader.u8();   // event
+    (void)reader.u16();  // event left
+
+    int kinds[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int node_count = reader.u8();
+    CHECK_EQ(node_count, 13);
+    for (int i = 0; i < node_count; ++i) {
+        const int kind = reader.u8();
+        CHECK(kind >= 0 && kind < static_cast<int>(NodeKind::Count));
+        ++kinds[kind];
+        (void)reader.i16();  // x
+        (void)reader.i16();  // y
+        (void)reader.u8();   // owner + 1
+        (void)reader.u8();   // progress
+        (void)reader.u8();   // capturer + 1
+        (void)reader.u8();   // flags
+        const int radius = reader.u16();
+        CHECK(radius == kRegionPointRadius || radius == kRegionHomeRadius);
+        CHECK_EQ(reader.u16(), 0);  // core hp
+        CHECK_EQ(reader.u16(), 0);  // core max
+    }
+    CHECK_EQ(kinds[static_cast<int>(NodeKind::RegionObjective)], 1);
+    CHECK_EQ(kinds[static_cast<int>(NodeKind::RegionResource)], 8);
+    CHECK_EQ(kinds[static_cast<int>(NodeKind::HomeOutpost)], 4);
+
+    const int tree_count = reader.u8();
+    CHECK_EQ(tree_count, kTreeNodeCount);
+    for (int i = 0; i < tree_count; ++i) {
+        (void)reader.u8();
+        (void)reader.u16();
+    }
+    (void)reader.u8();  // building cap
+    (void)reader.u8();  // tower cap
+
+    // prototype 壳
+    (void)reader.i16();
+    (void)reader.i16();
+    const int capacity = reader.u8();
+    CHECK_EQ(capacity, sim.region_ap_cap(0));
+    CHECK_EQ(reader.u8(), 0);  // talent 不再参与
+    (void)reader.u8();         // opening left
+    (void)reader.u8();         // build left
+    const int ap = reader.u8();
+    CHECK_EQ(ap, sim.region_ap(0));
+    CHECK_EQ(reader.u8(), 0);  // squads
+    CHECK_EQ(reader.u8(), 0);  // tower details
+    CHECK_EQ(reader.u8(), 0);  // walls
+    (void)reader.u8();         // storm left
+    (void)reader.u8();         // regen seconds
+    for (int p = 0; p < kPlayers; ++p) {
+        (void)reader.u8();
+        (void)reader.u8();
+    }
+    (void)reader.raw(30 * 20);  // vision cells
+    const int deck_count = reader.u8();
+    CHECK_EQ(deck_count, sim.region_deck_count(0));
+
+    // 8 字节地区扩展
+    CHECK_EQ(reader.u8(), kRegionSnapshotVersion);
+    CHECK_EQ(reader.u8(), 1);  // territory = home
+    CHECK_EQ(reader.u16(), 0);  // evolution resource
+    CHECK_EQ(reader.u16(), 0);  // earned
+    CHECK_EQ(reader.u8(), 0);   // unlock flags
+    CHECK_EQ(reader.u8(), 0);   // forms
+    CHECK_EQ(reader.remaining(), 0u);
+}

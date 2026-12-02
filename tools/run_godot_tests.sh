@@ -40,7 +40,7 @@ echo "[godot] $GODOT"
 "$GODOT" --version 2>/dev/null | tail -n 1
 
 status=0
-for suite in tests/test_decoder.gd tests/test_snapshot.gd tests/test_board_projection.gd; do
+for suite in tests/test_decoder.gd tests/test_snapshot.gd tests/test_region_wire.gd tests/test_region_hud.gd tests/test_board_projection.gd; do
     echo "--- $suite ---"
     if ! "$GODOT" --headless --path client/godot --script "res://$suite"; then
         echo "[fail] $suite 退出码非 0"

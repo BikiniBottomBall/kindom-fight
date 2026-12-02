@@ -13,6 +13,7 @@ const COST_COLORS := [Color("#7fd8ff"), Color("#f0b45a"), Color("#8be0c0"), Colo
 const COST_NAMES := ["人", "物", "能", "科"]
 
 var slot := 0
+var slot_key := 0
 var card: Dictionary = {}
 var selected := false
 var hovered := false
@@ -83,12 +84,20 @@ func _draw() -> void:
 		return
 
 	var font := get_theme_default_font()
-	draw_rect(Rect2(10, 10, 3, 40), tint)
-	draw_string(font, Vector2(19, 24), KIND_NAMES[kind], HORIZONTAL_ALIGNMENT_LEFT, -1, 13, tint)
+	var variant := str(card.get("variant", ""))
+	var branch := int(card.get("branch", -1))
+	var tone := Color(str(card.get("tint", ""))) if str(card.get("tint", "")) != "" else tint
+	draw_rect(Rect2(10, 10, 3, 40), tone)
+	draw_string(font, Vector2(19, 24), ("兵团 · 进化" if variant != "" else KIND_NAMES[kind]),
+		HORIZONTAL_ALIGNMENT_LEFT, -1, 13, tone)
 	var name_text := str(card.get("name", "?"))
 	draw_string(font, Vector2(19, 47), name_text, HORIZONTAL_ALIGNMENT_LEFT, 106, 16, Color("#f1f6fa"))
-	draw_line(Vector2(10, 58), Vector2(size.x - 10, 58), Color(tint, 0.45))
-	_draw_symbol(kind, Vector2(size.x * 0.5, 103), tint)
+	draw_line(Vector2(10, 58), Vector2(size.x - 10, 58), Color(tone, 0.45))
+	_draw_symbol(kind, Vector2(size.x * 0.5, 103), tone, branch)
+	var variant_desc := str(card.get("variant_desc", ""))
+	if variant_desc != "":
+		draw_string(font, Vector2(9, 143), variant_desc, HORIZONTAL_ALIGNMENT_CENTER,
+			int(size.x - 18), 11, tone.lightened(0.18))
 
 	# 构筑界面：这张带了几张（x1 白、x2 金，选了就看得见）
 	if copies > 0:
@@ -103,7 +112,24 @@ func _draw() -> void:
 			HORIZONTAL_ALIGNMENT_LEFT, -1, 14,
 			Color(1.0, 0.85, 0.35) if full else Color(0.9, 0.96, 1.0))
 
-	# 费用：底部一行，色点 + 数字
+	if slot_key > 0:
+		draw_string(font, Vector2(size.x - 36, size.y - 7), "槽%d" % slot_key,
+			HORIZONTAL_ALIGNMENT_LEFT, -1, 11, Color(0.68, 0.78, 0.9, 0.9))
+
+	# 地区战行动点费用：右上角一颗清晰的 AP 徽章。
+	var ap := int(card.get("ap", 0))
+	if ap > 0:
+		var badge := StyleBoxFlat.new()
+		badge.bg_color = Color(0.08, 0.13, 0.2, 0.96)
+		badge.border_color = tone
+		badge.set_border_width_all(1)
+		badge.set_corner_radius_all(8)
+		draw_style_box(badge, Rect2(size.x - 48, 8, 40, 24))
+		draw_string(font, Vector2(size.x - 44, 25), "%d AP" % ap,
+			HORIZONTAL_ALIGNMENT_LEFT, -1, 12, Color("#c9f0ff"))
+		return
+
+	# 旧卡表费用：底部一行，色点 + 数字
 	var costs: Array = card.get("costs", [])
 	var parts := []
 	for i in costs.size():
@@ -130,8 +156,40 @@ func _draw() -> void:
 		x += float(widths[i])
 
 
-func _draw_symbol(kind: int, center: Vector2, tint: Color) -> void:
+func _draw_symbol(kind: int, center: Vector2, tint: Color, branch: int = -1) -> void:
 	draw_arc(center, 31, 0, TAU, 48, Color(tint, 0.26), 1.5, true)
+	match branch:
+		0:
+			# 守卫：盾牌
+			draw_colored_polygon(PackedVector2Array([center + Vector2(-17, -20),
+				center + Vector2(17, -20), center + Vector2(15, 9), center,
+				center + Vector2(-15, 9)]), Color(tint, 0.82))
+			draw_rect(Rect2(center + Vector2(-4, -12), Vector2(8, 20)), Color("#1a2634"))
+			return
+		1:
+			# 突击：交叉双矛
+			for dir in [-1, 1]:
+				draw_line(center + Vector2(-18, 17) * Vector2(dir, 1),
+					center + Vector2(18, -18) * Vector2(dir, 1), tint, 3.0)
+				draw_colored_polygon(PackedVector2Array([
+					center + Vector2(18, -18) * Vector2(dir, 1),
+					center + Vector2(10, -13) * Vector2(dir, 1),
+					center + Vector2(14, -8) * Vector2(dir, 1)]), tint)
+			return
+		2:
+			# 长射：拉满的弓 + 长箭
+			draw_arc(center + Vector2(8, 0), 22, PI * 0.55, PI * 1.45, 28, tint, 2.5, true)
+			draw_line(center + Vector2(-14, 0), center + Vector2(22, 0), tint, 2.0)
+			draw_colored_polygon(PackedVector2Array([center + Vector2(25, 0),
+				center + Vector2(17, -5), center + Vector2(17, 5)]), tint)
+			return
+		3:
+			# 速射：三支短箭
+			for offset in [-9, 0, 9]:
+				draw_line(center + Vector2(-16, offset), center + Vector2(16, offset), tint, 2.0)
+				draw_colored_polygon(PackedVector2Array([center + Vector2(20, offset),
+					center + Vector2(13, offset - 4), center + Vector2(13, offset + 4)]), tint)
+			return
 	match kind:
 		0:
 			for side in [-1, 0, 1]:

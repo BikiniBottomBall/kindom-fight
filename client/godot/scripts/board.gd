@@ -4,6 +4,7 @@ extends Node2D
 const Battlefield = preload("res://scripts/battlefield_3d.gd")
 const Models = preload("res://scripts/battle_models.gd")
 const SnapshotParser = preload("res://scripts/snapshot_parser.gd")
+const RegionRules = preload("res://scripts/region_rules.gd")
 
 signal play_requested(world_pos: Vector2)
 
@@ -29,6 +30,7 @@ var preview_radius := 0      # 建筑占地半径 / 法术作用半径（像素�
 var preview_spell := 0       # 0 无 / 1 火 / 2 治疗 / 3 冰 / 4 集结 / 5 开路
 var forced_hover := Vector2(-1, -1)   # 截图演示用：钉住预览位置
 var territory_mask := PackedByteArray()   # 60×40，每格 = 4×4 地板格（服务器下发）
+var pending_tower_points: Array = []       # 已发送、服务端快照还没确认的塔位（每块领地一座）
 var show_territory := false                # 工具栏「领地」按钮：把自己的领地铺在地图上
 const MASK_COLS := 60
 const MASK_ROWS := 40
@@ -39,7 +41,7 @@ var cols := 30
 var rows := 20
 var bases: Array = []        # Vector2 × 4
 var base_max_hp: Array = []  # 每家的基地满血（先锋军团更高）
-var alliances: Array = []    # 每家的联盟编号
+var alliances: Array = []    # 每家的联盟编号：seat -> 颜色/阵营 id（S2C_Map 权威）
 
 const MIN_ZOOM := 1.0
 const MAX_ZOOM := 4.0
@@ -76,6 +78,7 @@ var _ground_dirty := true
 var _last_targeting := false
 var _last_territory := false
 var _last_squad := -1
+var _last_pending := 0
 var _occluded := {}
 
 
@@ -143,9 +146,23 @@ func set_map(map_cols: int, map_rows: int, map_tiles: PackedByteArray, base_posi
 	bases = base_positions
 	base_max_hp = base_max
 	alliances = map_alliances
+	_battle.set_factions(alliances)
 	if cols > 0 and rows > 0 and tiles.size() >= cols * rows:
 		_battle.set_map(cols, rows, tiles)
 	_ground_dirty = true
+
+
+## 座位号是命令/归属 ID；颜色是 S2C_Map 的 seat -> 阵营映射。
+func faction_color(seat: int) -> Color:
+	if seat >= 0 and seat < alliances.size():
+		return Models.faction(int(alliances[seat]))
+	return Models.faction(seat)
+
+
+func faction_name(seat: int) -> String:
+	if seat >= 0 and seat < alliances.size():
+		return RegionRules.faction_name(int(alliances[seat]))
+	return RegionRules.faction_name(seat)
 
 
 func set_snapshot(value: Dictionary) -> void:
@@ -192,10 +209,13 @@ func _process(delta: float) -> void:
 	if hover != point and (aiming or placement_active):
 		_ground_dirty = true
 	hover = point
-	if aiming != _last_targeting or show_territory != _last_territory or selected_squad_slot != _last_squad:
+	if (aiming != _last_targeting or show_territory != _last_territory
+			or selected_squad_slot != _last_squad
+			or pending_tower_points.size() != _last_pending):
 		_last_targeting = aiming
 		_last_territory = show_territory
 		_last_squad = selected_squad_slot
+		_last_pending = pending_tower_points.size()
 		_ground_dirty = true
 	if _ground_dirty:
 		_ground_dirty = false
@@ -270,17 +290,36 @@ func _draw_ground(canvas: Node2D) -> void:
 					canvas.draw_rect(rect, Color(0.42, 1.0, 0.75, 0.64), false, 2.8)
 	for site in snapshot.get("nodes", []):
 		var point := Vector2(site.x, site.y)
+		var kind := int(site.get("kind", -1))
 		var radius := float(site.get("radius", 160))
-		var tone := Models.faction(int(site.owner))
+		var owner := int(site.owner)
+		var tone := faction_color(owner)
+		if kind == RegionRules.KIND_HOME:
+			# 家园是固定归属、不可占领的建造区：实心外环 + 无进度圈。
+			canvas.draw_circle(point, radius, Color(tone, 0.07))
+			canvas.draw_arc(point, radius, 0, TAU, 72, Color(tone, 0.75), 3.0, true)
+			canvas.draw_arc(point, radius + 9.0, 0, TAU, 72, Color(tone, 0.24), 2.0, true)
+			continue
 		canvas.draw_circle(point, radius, Color(tone, 0.10))
 		canvas.draw_arc(point, radius, 0, TAU, 72, Color(tone, 0.9), 4.0, true)
+		if kind == RegionRules.KIND_CENTER:
+			canvas.draw_arc(point, radius + 6.0, 0, TAU, 72, Color("#ffe397"), 2.0, true)
+		elif kind == RegionRules.KIND_RESOURCE:
+			canvas.draw_arc(point, radius + 6.0, 0, TAU, 72, Color("#b7d5ff"), 2.0, true)
 		if int(site.capturer) >= 0 and int(site.progress) > 0:
 			canvas.draw_arc(point, radius + 10.0, -PI * 0.5, -PI * 0.5 + TAU * float(site.progress) / 100.0,
-				52, Models.faction(int(site.capturer)), 6.0, true)
+				52, faction_color(int(site.capturer)), 6.0, true)
+		if int(site.get("flags", 0)) & 4:
+			canvas.draw_arc(point, radius + 20.0, 0, TAU, 72, Color("#ffb35c"), 5.0, true)
 		if int(site.get("flags", 0)) & 2:
 			canvas.draw_arc(point, radius + 20.0, 0, TAU, 72, Color("#ffe397"), 4.0, true)
 	if snapshot.has("prototype") and not snapshot.get("region_battle", false):
 		canvas.draw_arc(snapshot.prototype.site, 52.0, 0, TAU, 36, Color("#ffc27b"), 4.0, true)
+	for point in pending_tower_points:
+		var pending: Vector2 = point
+		canvas.draw_circle(pending, 34.0, Color("#8cdef9aa"))
+		canvas.draw_arc(pending, 34.0, 0, TAU, 32, Color("#d8f5ff"), 3.0, true)
+		canvas.draw_arc(pending, 46.0, -PI * 0.5, PI * 1.5, 40, Color("#8cdef9"), 2.0, true)
 	for building in snapshot.get("buildings", []):
 		if int(building.owner) == my_player and int(building.rally_x) >= 0:
 			_draw_order(canvas, Vector2(building.x, building.y), Vector2(building.rally_x, building.rally_y),
@@ -292,7 +331,7 @@ func _draw_ground(canvas: Node2D) -> void:
 	for unit in snapshot.get("units", []):
 		var squad: Dictionary = squads.get(int(unit.id), {})
 		var point := Vector2(unit.x, unit.y)
-		var tone := Models.faction(int(unit.owner))
+		var tone := faction_color(int(unit.owner))
 		if not squad.is_empty():
 			var selected := int(unit.owner) == my_player and int(squad.slot) == selected_squad_slot
 			canvas.draw_arc(point, 48.0, 0.0, TAU, 32, Color(tone, 0.9), 5.0 if selected else 3.0, true)
@@ -328,9 +367,10 @@ func _draw_labels() -> void:
 		if not region and not alive:
 			continue
 		var screen := _label_point(point, 82)
-		var tone := Models.faction(owner)
+		var tone := faction_color(owner)
 		if region:
-			var caption := "基地核心 · 已摧毁" if not alive else "基地核心 · 存活 %d/%d" % [hp, maximum]
+			var caption := "家园 · 不可占领 · 基地核心 已摧毁" if not alive \
+				else "家园 · 不可占领 · 基地核心 %d/%d" % [hp, maximum]
 			_bar(screen, 82, hp, maximum, tone if alive else Color("#6b7682"))
 			_label(screen + Vector2(0, -7), caption, tone.lightened(0.18) if alive else Color("#ff8a80"), 14)
 		else:
@@ -338,24 +378,34 @@ func _draw_labels() -> void:
 			_label(screen + Vector2(0, -6), "%d" % hp, Color("#eef5fa"), 14)
 	for site in snapshot.get("nodes", []):
 		var kind := int(site.kind)
-		if kind < 2:
+		if region:
+			# 家园标记和基地核心同点：基地标签已经写了“家园 · 不可占领”，这里跳过。
+			if kind == RegionRules.KIND_HOME:
+				continue
+			if kind != RegionRules.KIND_CENTER and kind != RegionRules.KIND_RESOURCE:
+				continue
+			var region_owner := int(site.owner)
+			var point := Vector2(site.x, site.y)
+			var screen := _label_point(point, 52)
+			var tone := faction_color(region_owner)
+			if region_owner < 0:
+				tone = Models.NEUTRAL
+			var caption := RegionRules.node_state_text(site, my_player, alliances)
+			_label(screen + Vector2(0, -8), caption,
+				tone.lightened(0.24) if region_owner >= 0 else Color("#d8ccff"),
+				16 if kind == RegionRules.KIND_CENTER else 14)
+			var hp := int(site.get("core_hp", 0))
+			if hp > 0:
+				_bar(screen, 62, hp, int(site.get("core_max", hp)), tone)
 			continue
-		if region and kind == SnapshotParser.HOME_OUTPOST_KIND:
+		if kind < 2:
 			continue
 		var point := Vector2(site.x, site.y)
 		var screen := _label_point(point, 68 if kind == 6 else 52)
-		var tone := Models.faction(int(site.owner))
+		var tone := faction_color(int(site.owner))
 		var caption := str(["", "", "高资源片区", "城市据点", "中立据点", "地区关键据点", "个人据点"][clampi(kind, 0, 6)])
 		var owner := int(site.owner)
-		if region and kind == 5:
-			caption = "中央据点 · 行动点上限 +1"
-			if owner >= 0 and owner < 4:
-				caption += " · " + ["蓝方", "红方", "绿方", "金方"][owner]
-			elif int(site.get("core_hp", 0)) > 0:
-				caption += " · 地方守军"
-			else:
-				caption += " · 中立"
-		elif kind == 5:
+		if kind == 5:
 			caption += " · " + (["蓝方", "红方", "绿方", "金方"][owner] if owner >= 0 and owner < 4 else "地方守军")
 		var progress := int(site.progress)
 		if progress > 0:
@@ -376,14 +426,14 @@ func _draw_labels() -> void:
 				_bar(screen, 30, progress, 100, Color("#8cdef9"))
 			else:
 				var maximum := int(item.get("max_hp", item.get("max", 1)))
-				_bar(screen, 30, int(item.hp), maximum, Models.faction(int(item.owner)))
+				_bar(screen, 30, int(item.hp), maximum, faction_color(int(item.owner)))
 	var squads: Dictionary = snapshot.get("prototype", {}).get("squads", {})
 	for unit in snapshot.get("units", []):
 		var id := int(unit.id)
 		if not squads.has(id) and int(unit.hp) >= int(unit.max) and not _occluded.has(id):
 			continue
 		var screen := _label_point(_unit_positions.get(id, Vector2(unit.x, unit.y)), 46 if squads.has(id) else 33)
-		_bar(screen, 39 if squads.has(id) else 24, int(unit.hp), int(unit.max), Models.faction(int(unit.owner)))
+		_bar(screen, 39 if squads.has(id) else 24, int(unit.hp), int(unit.max), faction_color(int(unit.owner)))
 
 
 # 地区战的基地标记跟着个人据点节点走；淘汰后节点 owner=-1，回退到地图基地坐标。
@@ -467,6 +517,7 @@ func shake(amount: float) -> void:
 
 
 var placement_building := -1   # 正在放置的建筑类型（4 = 防御塔，用来画攻击范围）
+var placement_tower_kind := 0  # 1 = 箭塔（新地区战唯一可建造塔）
 
 func pick_structure(world_point: Vector2) -> Dictionary:
 	return _battle.pick_structure(world_to_screen(world_point) - VIEW_RECT.position)
@@ -489,6 +540,9 @@ func placement_ok_at(point: Vector2) -> bool:
 	var is_tower := placement_building == 4
 	if snapshot.get("region_battle", false):
 		if is_tower:
+			var check := RegionRules.can_build_arrow(snapshot, my_player, point, pending_tower_points)
+			if not bool(check.get("ok", false)):
+				return false
 			for tower in snapshot.get("towers", []):
 				if point.distance_squared_to(Vector2(tower.x, tower.y)) < 120.0 * 120.0:
 					return false
@@ -666,7 +720,7 @@ func _draw_placement(canvas: Node2D) -> void:
 			FOOTPRINT_TILES * TILE, FOOTPRINT_TILES * TILE),
 			Color(fill.r, fill.g, fill.b, 0.9), false, 2.0)
 		if placement_building == 4:  # 防御塔：额外画射程
-			var reach := TOWER_RANGE
+			var reach := TOWER_RANGE + (55.0 if placement_tower_kind == 1 else 0.0)
 			if placement_support_kind == 2:
 				reach += 55.0
 			elif placement_support_kind == 3:

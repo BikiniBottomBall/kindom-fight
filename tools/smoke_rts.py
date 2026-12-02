@@ -3,7 +3,7 @@
 
 它干四件事：
   1. 用真实 TCP 连上服务端，验证帧格式（magic / version / 长度前缀 / 粘包）
-  2. 提交一副 8 张的合法卡组，然后按资源随机出牌
+  2. 选阵营直接开局，验证固定手牌并按行动点出牌
   3. 把 S2C_Map / S2C_Snapshot / S2C_Territory 全字段解出来，断言"每个字节都被吃掉"
   4. 断言数值在合理范围：hp <= max、坐标在地图内、资源非负、至少收到 N 个快照
 
@@ -28,8 +28,8 @@ VERSION = 1
 HEADER = 13
 PLAYERS = 4
 
-C2S_DECK = 103
 C2S_PLAY = 105
+C2S_START = 132
 C2S_REMATCH = 109
 S2C_WELCOME = 101
 S2C_CARD_POOL = 102
@@ -48,6 +48,8 @@ S2C_BUILD_TOWER_ACK = 124
 S2C_SET_UNIT_ACK = 126
 S2C_SET_RALLY_ACK = 128
 S2C_UNIT_TABLE = 129
+REGION_COSTS = {40: 1, 41: 2}
+RESOURCE_KINDS = {5, 7}
 
 CMD_NAMES = {
     S2C_WELCOME: "Welcome",
@@ -227,11 +229,37 @@ def parse_snapshot(payload):
                       "core_hp": b.u16(), "core_max": b.u16()})
     snap["nodes"] = nodes
 
-    # 局内成长树：12 个节点（是否点亮 + 价格）
+    # 保留原快照的基础布局，地区战成长数据放在末尾。
     snap["upgrades"] = [{"taken": b.u8() != 0, "cost": b.u16()} for _ in range(b.u8())]
     snap["building_cap"] = b.u8()
     snap["tower_cap"] = b.u8()
 
+    b.raw(4)  # 旧塔位坐标
+    capacity = b.u8()
+    b.raw(3)  # 旧天赋、备战和建造计时
+    ap = b.u8()
+    snap["squads"] = {
+        b.u16(): {"owner": b.u8(), "slot": b.u8(), "order": b.u8(),
+                  "members": b.u8(), "x": b.i16(), "y": b.i16()}
+        for _ in range(b.u8())
+    }
+    tower_details = {b.u16(): (b.u8(), b.u8()) for _ in range(b.u8())}
+    for tower in towers:
+        detail = tower_details.get(tower["id"])
+        if detail is None:
+            raise ProtoError("塔的明细缺少 id=%d" % tower["id"])
+        tower["kind"], tower["disabled"] = detail
+    b.raw(b.u8() * 7)  # 旧路障条目
+    b.raw(2 + PLAYERS * 2)  # 风暴、回复周期与外交
+    b.raw(30 * 20)  # 战争迷雾
+    deck_count = b.u8()
+    if b.u8() != 1:
+        raise ProtoError("地区争夺快照版本不匹配，请重新编译服务端")
+    snap["region"] = {
+        "ap": ap, "capacity": capacity, "deck_count": deck_count,
+        "territory": b.u8(), "resource": b.u16(), "earned": b.u16(),
+        "unlock_flags": b.u8(), "forms": b.u8(),
+    }
     if b.left() != 0:
         raise ProtoError("快照长度对不上：解析完还剩 %d 字节（字段顺序漂移）" % b.left())
     return snap
@@ -247,8 +275,25 @@ def check_snapshot(snap, map_w, map_h, unit_ids, failures):
     if snap["manpower"] > snap["manpower_cap"]:
         failures.append("%s 人力 %d 超过上限 %d"
                         % (tag, snap["manpower"], snap["manpower_cap"]))
-    if not 1 <= len(snap["hand"]) <= 8:
-        failures.append("%s 手牌张数异常: %d" % (tag, len(snap["hand"])))
+    if len(snap["hand"]) != 3 or any(
+            card not in REGION_COSTS and card != 0xFFFF for card in snap["hand"]):
+        failures.append("%s 手牌异常: %s" % (tag, snap["hand"]))
+
+    region = snap["region"]
+    held = sum(n["owner"] == 0 and n["kind"] in RESOURCE_KINDS for n in snap["nodes"])
+    if snap["bases"][0] > 0 and (
+            region["territory"] != 1 + held or region["capacity"] != 3 + held):
+        failures.append("%s 据点数与领地或行动点上限不一致: %s" % (tag, region))
+    if not (0 <= region["ap"] <= region["capacity"] and
+            0 <= region["resource"] <= region["earned"] and region["deck_count"] <= 6):
+        failures.append("%s 资源越界: %s" % (tag, region))
+    own_squads = sum(squad["owner"] == 0 for squad in snap["squads"].values())
+    if snap["bases"][0] > 0 and (
+            own_squads + region["deck_count"] + sum(cid != 0xFFFF for cid in snap["hand"]) != 6):
+        failures.append("%s 牌堆、手牌与场上兵团总数应为 6" % tag)
+    if (region["unlock_flags"] not in (0, 1, 3) or region["forms"] & 0xF0 or
+            (region["forms"] & 3) == 3 or (region["forms"] >> 2) == 3):
+        failures.append("%s 进化状态越界: %s" % (tag, region))
 
     for t in snap["towers"]:
         if t["hp"] > t["max"]:
@@ -282,10 +327,8 @@ def check_snapshot(snap, map_w, map_h, unit_ids, failures):
             failures.append("%s 城镇核心 hp %d > max %d"
                             % (tag, n["core_hp"], n["core_max"]))
 
-    if len(snap["upgrades"]) != 12:
-        failures.append("%s 成长树节点数不是 12: %d" % (tag, len(snap["upgrades"])))
-    if snap["building_cap"] <= 0:
-        failures.append("%s 建筑上限不合理: %d" % (tag, snap["building_cap"]))
+    if sum(n["kind"] in RESOURCE_KINDS for n in snap["nodes"]) != 9:
+        failures.append("%s 地图必须有 9 个可争夺的资源点" % tag)
 
 
 def main():
@@ -294,9 +337,6 @@ def main():
     ap.add_argument("--port", type=int, default=9700)
     ap.add_argument("--seconds", type=float, default=20.0)
     ap.add_argument("--min-snapshots", type=int, default=50)
-    ap.add_argument("--deck", default="0,1,2,3,4,5,6,28",
-                    help="8 张卡，必须在同一阵营的池子里（先锋军团 = 0~6 + 28/32/36），"
-                         "同卡最多 2 张")
     args = ap.parse_args()
 
     # Windows 终端默认 cp936，中文日志会花；CI 上是 UTF-8 无所谓，这里统一一下
@@ -306,20 +346,14 @@ def main():
         except (OSError, ValueError):
             pass
 
-    deck = [int(x) for x in args.deck.split(",") if x.strip()]
-    if len(deck) != 8:
-        print("[smoke] 卡组必须是 8 张（kDeckSize=8），现在是 %d 张" % len(deck))
-        return 1
-
     try:
         conn = Conn(args.host, args.port)
     except OSError as exc:
         print("[smoke] 连不上 %s:%d —— %s" % (args.host, args.port, exc))
         return 2
 
-    print("[smoke] 已连接 %s:%d，卡组 %s" % (args.host, args.port, deck))
+    print("[smoke] 已连接 %s:%d，验证地区争夺固定牌组" % (args.host, args.port))
 
-    costs = {}
     bases = [(0, 0)] * PLAYERS
     map_w, map_h = 4800, 3200
     territory_cells = 0
@@ -360,34 +394,33 @@ def main():
                           "deck=%d hand=%d pool=%d build=%s"
                           % (player, ai, human, players, deck_size, hand_size,
                              pool_size, build_stamp))
-                    if deck_size != 8:
-                        failures.append("welcome 里 kDeckSize=%d，期望 8" % deck_size)
-                    if pool_size != 40:
-                        failures.append("welcome 里卡池=%d，期望 40" % pool_size)
-                    body = (struct.pack(">B", len(deck))
-                            + b"".join(struct.pack(">H", c) for c in deck)
-                            + struct.pack(">B", 0))  # 联盟 0 = 先锋军团
-                    conn.send(C2S_DECK, body)
+                    if (player, players, deck_size, hand_size, pool_size, b.u8()) != (
+                            0, 4, 6, 3, 2, 2) or b.left():
+                        raise ProtoError("welcome 不是新版地区争夺")
+                    conn.send(C2S_START, bytes([0]))
 
                 elif cmd == S2C_CARD_POOL:
                     b = Buf(payload)
                     n = b.u16()
                     names = []
+                    costs = {}
                     for _ in range(n):
                         cid = b.u16()
                         b.u8()   # alliance
                         b.u8()   # kind
-                        m, f, e, t = b.u16(), b.u16(), b.u16(), b.u16()
+                        b.raw(4)  # 人力、物资
+                        ap_cost = b.u16()
+                        b.u16()  # 科技
                         b.u16()  # radius（范围技能的作用半径）
                         b.u8()   # building（255 = 不是建筑）
                         b.u8()   # spell
                         names.append(b.text())
-                        costs[cid] = (m, f, e, t)
+                        costs[cid] = ap_cost
                     if b.left() != 0:
                         failures.append("卡池解析还剩 %d 字节" % b.left())
-                    print("[smoke] 卡池 %d 张: %s" % (n, " ".join(names[:8]) + " …"))
-                    if n != 40:
-                        failures.append("卡池张数 %d，期望 40" % n)
+                    print("[smoke] 卡牌 %d 种: %s" % (n, " ".join(names)))
+                    if n != 2 or costs != REGION_COSTS:
+                        failures.append("地区争夺卡池必须是 1 AP 长矛、2 AP 弓兵")
 
                 elif cmd == S2C_MAP:
                     b = Buf(payload)
@@ -408,13 +441,18 @@ def main():
                              alliances, sorted(counts.items())))
                     if len(set(bases)) != PLAYERS:
                         failures.append("4 家出生点有重复: %s" % (bases,))
+                    if base_max != [5200] * PLAYERS:
+                        failures.append("四方核心满血必须一致: %s" % base_max)
                     if b.left() != 0:
                         failures.append("地图解析还剩 %d 字节" % b.left())
 
                 elif cmd == S2C_MATCH_START:
                     b = Buf(payload)
-                    print("[smoke] 开局：player=%d 时限=%ds 总部支援=%ds"
-                          % (b.u8(), b.u16(), b.u16()))
+                    player, seconds = b.u8(), b.u16()
+                    b.u16()  # 保留字段
+                    if b.left():
+                        failures.append("对局开场消息有多余字节")
+                    print("[smoke] 开局：player=%d 正常阶段=%ds" % (player, seconds))
 
                 elif cmd == S2C_TERRITORY:
                     b = Buf(payload)
@@ -447,30 +485,28 @@ def main():
                     snap = parse_snapshot(payload)
                     snapshots += 1
                     check_snapshot(snap, map_w, map_h, unit_ids, failures)
+                    region = snap["region"]
+                    if snapshots == 1 and (snap["hand"], region["ap"], region["capacity"],
+                                           region["territory"], region["deck_count"]) != (
+                                               [40, 41, 40], 2, 3, 1, 3):
+                        failures.append("开局手牌、牌堆、行动点或领地与固定规则不同")
 
                     if snap["tick"] - last_report >= 100:
                         last_report = snap["tick"]
                         owned = sum(1 for n in snap["nodes"] if n["owner"] >= 0)
-                        print("[t=%5d] 人=%d/%d 物=%d 能=%d 科=%d 领=%d bases=%s alive=%d "
+                        print("[t=%5d] AP=%d/%d 领地=%d 进化=%d/%d bases=%s alive=%d "
                               "units=%d buildings=%d nodes=%d/%d left=%ds"
-                              % (snap["tick"], snap["manpower"], snap["manpower_cap"],
-                                 snap["materiel"], snap["energy"], snap["tech"],
-                                 snap["territory"], snap["bases"], snap["alive"],
+                              % (snap["tick"], region["ap"], region["capacity"], region["territory"],
+                                 region["resource"], region["earned"], snap["bases"], snap["alive"],
                                  len(snap["units"]), len(snap["buildings"]), owned,
                                  len(snap["nodes"]), snap["remaining"]))
 
-                    res = (snap["manpower"], snap["materiel"], snap["energy"], snap["tech"])
                     affordable = [i for i, cid in enumerate(snap["hand"])
-                                  if all(costs.get(cid, (9999, 9999, 9999, 9999))[k] <= res[k]
-                                         for k in range(4))]
+                                  if cid in REGION_COSTS and REGION_COSTS[cid] <= region["ap"]]
                     if (affordable and snap["tick"] - last_play_tick >= 40
                             and rng.random() < 0.6):
                         slot = rng.choice(affordable)
-                        my_base = bases[0]
-                        x = my_base[0] + rng.randint(-320, 320)
-                        y = my_base[1] + rng.randint(-320, 320)
-                        x = max(70, min(map_w - 70, x))
-                        y = max(70, min(map_h - 70, y))
+                        x, y = bases[0]
                         conn.send(C2S_PLAY, struct.pack(">B h h", slot, x, y))
                         plays += 1
                         last_play_tick = snap["tick"]

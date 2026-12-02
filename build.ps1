@@ -4,6 +4,7 @@
 #   powershell -ExecutionPolicy Bypass -File build.ps1 test     build and run unit tests
 #   powershell -ExecutionPolicy Bypass -File build.ps1 run      build and run the AI demo
 #   powershell -ExecutionPolicy Bypass -File build.ps1 play     build and play: you vs AI
+#   powershell -ExecutionPolicy Bypass -File build.ps1 server   build the Godot game's server only
 #   powershell -ExecutionPolicy Bypass -File build.ps1 clean    remove build/
 #
 # Toolchain: MSYS2 UCRT64 g++ 15.2 (already on PATH)
@@ -13,7 +14,7 @@
 # there is no BOM, which corrupts any non-ASCII byte and breaks parsing.
 
 param(
-    [ValidateSet('build', 'test', 'run', 'play', 'clean', 'all', 'bench', 'serve')]
+    [ValidateSet('build', 'test', 'run', 'play', 'clean', 'all', 'bench', 'server', 'serve')]
     [string]$Target = 'all'
 )
 
@@ -67,9 +68,6 @@ function Invoke-Link([string[]]$objects, [string]$exeName) {
 }
 
 function Invoke-Build {
-    New-Item -ItemType Directory -Force -Path $objDir | Out-Null
-    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-
     # 1) core library: every .cpp under src/ except src/main.cpp
     $coreObjects = @()
     foreach ($src in (Get-CppSources 'src' @('src/main.cpp'))) {
@@ -133,6 +131,17 @@ function Invoke-Tests([string]$testExe) {
 
 if ($Target -eq 'clean') { Remove-BuildOutput; return }
 
+New-Item -ItemType Directory -Force -Path $objDir | Out-Null
+New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+
+if ($Target -in @('server', 'serve')) {
+    $serverSources = @(Get-CppSources 'src/rts') + @(Get-CppSources 'src/net') + @('tools/rts_server.cpp')
+    $serverObjects = foreach ($source in $serverSources) { Invoke-Compile $source }
+    $serverExe = Invoke-Link $serverObjects 'kingdom_fight_server.exe'
+    if ($Target -eq 'serve') { & $serverExe }
+    return
+}
+
 $products = Invoke-Build
 
 switch ($Target) {
@@ -140,6 +149,5 @@ switch ($Target) {
     'run'  { & $products.Demo }
     'play' { if ($products.Cli) { & $products.Cli } else { Write-Host 'client/cli/main.cpp not found' } }
     'bench' { if ($products.Bench) { & $products.Bench --matches 60 } }
-    'serve' { if ($products.Server) { & $products.Server } }
     'all'  { Invoke-Tests $products.Tests }
 }

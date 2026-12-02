@@ -60,8 +60,9 @@ struct MatchConfig {
     // 注意：这是**唯一**的一处定义，别再另开一个同名常量（以前就撞过一次）。
     int hq_cost_territory = 15;
     bool prototype = false;
+    // 地区争夺是唯一可玩模式：prototype + region_battle 一起为真时走 rts/region。
+    // 旧模式仍保留为库路径（单测 / bench / 回放工具使用），但不再由可执行服务端选择。
     bool region_battle = false;
-    int region_owner = -1;  // 参战席位，-1 表示地区由地方守军控制。
 };
 
 inline constexpr int kPrototypeOpeningSeconds = 20;
@@ -147,8 +148,9 @@ enum class NodeKind : std::uint8_t {
     Rich,          // 高资源片区：物资 + 能源，产量翻倍，占地一片
     Town,          // 城镇据点：原星球守军，固定工事 + 固定产出，打掉核心才能占
     Outpost,       // 原型中立据点：持有时增加一点资源上限
-    RegionObjective,
-    HomeOutpost,
+    RegionObjective,  // 地区争夺：中央资源点（kind 5）
+    HomeOutpost,      // 地区争夺：固定家园标记（kind 6），不是资源点
+    RegionResource,   // 地区争夺：可占领资源点（kind 7）
     Count,
 };
 
@@ -171,6 +173,9 @@ struct ResourceNode {
     int guard_cd = 0;
     int guard_ticks = 0;
     int claim_radius_tiles = 0;   // 占领后并入领地的半径（格）
+    // 地区争夺：经济时钟按点独立走，易主时归零（"Point clocks start over on takeover"）。
+    int ap_ticks = 0;    // 每 +1 AP / 12 秒
+    int evo_ticks = 0;   // 每 +1 进化资源 / 10 秒
 };
 
 // 片区半径
@@ -350,46 +355,9 @@ inline constexpr std::array<int, 7> kPrototypeCards{
     kPrototypeHeroCard, kPrototypeWallCard, kPrototypeStormCard};
 inline constexpr int kPrototypeSquadMembers = 4;
 
-// ---- 地区战的牌库构筑与循环 ------------------------------------------------
-// 战前按顺序配 12 张，起手 5 张；兵团与一次性战术都在牌库里，建筑仍走独立建造栏。
-// 出牌从牌堆顶补一张；一次性战术结算后回**队尾**；兵团卡部署后留在场外，
-// 只有该兵团全灭才回队尾，之后才可能再被抽到。
-inline constexpr int kRegionDeckSize = 12;
-inline constexpr int kRegionHandSize = 5;
-inline constexpr int kRegionMaxSquads = 12;  // 兵团句柄上限（每张兵团卡一个）
-
-// 地区战正常阶段结束后若仍有多家存活，进入最多 360 秒加时。
-// 加时期间全体兵团对玩家基地 / 塔 / 建筑的攻城伤害 +50%：
-// 在既有攻城倍率之后组合（普通兵团 35% → 52%，攻城兵 300% → 450%），全程整数。
-inline constexpr int kRegionOvertimeSeconds = 6 * 60;
-inline constexpr int kRegionOvertimeTicks = kRegionOvertimeSeconds * kTickHz;
-inline constexpr int kRegionOvertimeSiegePercent = 150;
-
-// 可入牌库的卡：5 种兵团卡 + 4 张一次性战术（含两张主线法术原型）。
-// 单卡最多 kMaxCardCopies 张，9 种 × 2 = 18 张可选空间，够拼 12 张。
-inline constexpr std::array<int, 9> kRegionDeckPool{
-    kPrototypeSpearCard, kPrototypeArcherCard, kPrototypeShieldCard, kPrototypeRiderCard,
-    kPrototypeHeroCard, kPrototypeWallCard, kPrototypeStormCard, 4, 30};
-
-[[nodiscard]] inline constexpr bool is_region_deck_card(int id) {
-    for (const int candidate : kRegionDeckPool) {
-        if (candidate == id) return true;
-    }
-    return false;
-}
-
-// 默认推荐牌组：和客户端「推荐」按钮的算法一致 —— 5 种兵团各 2 张（10 张），
-// 再按卡池顺序补两张战术：石墙×1 + 破障风暴×1，正好 12 张。
-inline constexpr std::array<int, kRegionDeckSize> kRegionStarterDeck{
-    kPrototypeSpearCard, kPrototypeSpearCard, kPrototypeArcherCard, kPrototypeArcherCard,
-    kPrototypeShieldCard, kPrototypeShieldCard, kPrototypeRiderCard, kPrototypeRiderCard,
-    kPrototypeHeroCard, kPrototypeHeroCard, kPrototypeWallCard, kPrototypeStormCard};
-
-// AI 牌组：更偏兵团，带两张轨道炮击和一张风暴。
-inline constexpr std::array<int, kRegionDeckSize> kRegionAiDeck{
-    kPrototypeSpearCard, kPrototypeSpearCard, kPrototypeArcherCard, kPrototypeArcherCard,
-    kPrototypeShieldCard, kPrototypeRiderCard, kPrototypeRiderCard, kPrototypeHeroCard,
-    kPrototypeWallCard, kPrototypeStormCard, 4, 4};
+// 地区争夺的牌库 / 经济 / 进化常量都在 rts/region.h（唯一权威定义）。
+// 旧的 12 张构筑、5 张起手、中央行动点上限 +1 这一套已经删除，
+// 不再以"第二个地区开关"的形式叠在新规则上。
 
 [[nodiscard]] inline constexpr int prototype_card_cost(int id) {
     return id == kPrototypeSpearCard || id == kPrototypeCards[2] ? 1 : 2;
@@ -431,6 +399,12 @@ struct Unit {
     // 亚像素移动累加器：speed 是"像素/秒"，每 tick 只能移动整数像素，
     // 余数攒起来，避免 56px/s 被截成 2px/tick（40px/s）这种误差。
     int move_acc = 0;
+    // 地区争夺的兵团在部署瞬间锁定战斗属性（现有形态变化只影响之后部署的兵团）。
+    // 0 = 使用兵种表里的标准值；非地区战单位始终为 0。
+    int dmg_override = 0;
+    int range_override = 0;
+    int atk_ticks_override = 0;
+    int speed_override = 0;
     // A* 路径缓存：只在目标变了或者走完时重算
     int path_target_x = -1;
     int path_target_y = -1;

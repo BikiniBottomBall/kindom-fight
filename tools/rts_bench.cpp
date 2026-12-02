@@ -52,20 +52,6 @@ std::uint32_t next_random(std::uint32_t& state) {
     return state;
 }
 
-std::vector<int> make_deck(std::uint32_t& rng, Alliance alliance) {
-    // 只能从自己阵营的 10 张池子里挑 8 张（不放回，所以不会出现 3 张重复）
-    const auto& source = card_pool(alliance);
-    std::vector<int> pool(source.begin(), source.end());
-    std::vector<int> deck;
-    for (int i = 0; i < kDeckSize; ++i) {
-        const auto index = static_cast<std::size_t>(next_random(rng) % pool.size());
-        deck.push_back(pool[index]);
-        std::swap(pool[index], pool.back());
-        pool.pop_back();
-    }
-    return deck;
-}
-
 void print_watch_line(const Sim& sim) {
     std::printf("t=%5d  base", sim.tick());
     for (int p = 0; p < kPlayers; ++p) std::printf(" %4d", sim.base_hp(p));
@@ -86,20 +72,16 @@ int main(int argc, char** argv) {
     int matches = 50;
     bool watch = false;
     bool verbose = false;
-    // 默认是"压缩节奏"：900 秒一局、120 秒解锁总部支援，跑得快、能在一分钟里看到后期机制。
-    // 要验**出厂节奏**就显式传 --match-seconds 1800 --hq-unlock 900，
-    // 否则改一局时长/解锁时间的时候，bench 根本不会反映出来。
-    int match_seconds = 900;
-    int hq_unlock_seconds = 120;
-    // --shipping：不吃上面那两个压缩值，直接用 MatchConfig 的出厂默认
-    //（跟着 types.h 走，改默认值时门禁自动同步，不用在两处抄数字）
+    // 地区争夺默认 6 分钟正常阶段 + 最多 6 分钟加时；--match-seconds 只缩正常阶段。
+    int match_seconds = kRegionNormalSeconds;
+    // --shipping：直接取地区争夺的出厂节奏（360 秒），门禁跟着常量走。
     bool shipping_timing = false;
     // 节奏门禁（CI 用）：--check 时按阈值判定，超了返回 1。
     // 这是一道**下限保险**，不是平衡目标 —— 阈值故意留得很宽，只用来接住
     // "节奏彻底崩掉（全都在拖时长）" 这种回归。平衡目标见 README 的数值基线。
     bool check = false;
-    int max_avg_seconds = 840;
-    int max_timeout_percent = 85;
+    int max_avg_seconds = 720;
+    int max_timeout_percent = 30;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--matches") == 0 && i + 1 < argc) {
             matches = std::atoi(argv[++i]);
@@ -115,17 +97,14 @@ int main(int argc, char** argv) {
             max_timeout_percent = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--match-seconds") == 0 && i + 1 < argc) {
             match_seconds = std::atoi(argv[++i]);
-        } else if (std::strcmp(argv[i], "--hq-unlock") == 0 && i + 1 < argc) {
-            hq_unlock_seconds = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--shipping") == 0) {
             shipping_timing = true;
         } else {
             std::printf(
                 "用法: %s [--matches N] [--watch] [--verbose]\n"
-                "      [--shipping] [--match-seconds 900] [--hq-unlock 120]\n"
-                "      [--check] [--max-avg-seconds 840] [--max-timeout-percent 85]\n"
-                "默认是压缩节奏（900 秒 / 120 秒），跑得快但**验不出真局的问题**；\n"
-                "验出厂节奏用 --shipping（直接取 MatchConfig 的默认值）。\n",
+                "      [--shipping] [--match-seconds 360]\n"
+                "      [--check] [--max-avg-seconds 720] [--max-timeout-percent 30]\n"
+                "基准模式固定为地区争夺：4 家 AI、固定 6 张牌库、360 秒 + 加时。\n",
                 argv[0]);
             return 2;
         }
@@ -136,47 +115,34 @@ int main(int argc, char** argv) {
     Stats stats;
 
     for (int index = 0; index < matches; ++index) {
-        // 每家随机一个联盟，卡组只能从该阵营的池子里出
+        // 四家数值相同，联盟只决定颜色/名字；AI 仍然按各自席位打。
         std::array<Alliance, kPlayers> factions{};
         for (int p = 0; p < kPlayers; ++p) {
             factions[static_cast<std::size_t>(p)] =
                 static_cast<Alliance>(next_random(rng) % kAllianceCount);
         }
 
-        std::array<std::vector<int>, kPlayers> decks;
-        for (int p = 0; p < kPlayers; ++p) {
-            decks[static_cast<std::size_t>(p)] =
-                make_deck(rng, factions[static_cast<std::size_t>(p)]);
-        }
-
         Sim sim;
         MatchConfig config;
+        config.prototype = true;
+        config.region_battle = true;
         config.terrain_variant = static_cast<int>(next_random(rng) % kTerrainVariants);
         config.spawn_seed = next_random(rng);
-        // 默认压缩节奏；--shipping 用 MatchConfig 的出厂默认（跟着 types.h 走）
-        if (shipping_timing) {
-            const MatchConfig factory{};
-            config.match_seconds = factory.match_seconds;
-            config.hq_unlock_seconds = factory.hq_unlock_seconds;
-        } else {
-            config.match_seconds = match_seconds;
-            config.hq_unlock_seconds = hq_unlock_seconds;
-        }
-        if (!sim.start(decks, config, factions)) {
+        config.match_seconds = shipping_timing ? kRegionNormalSeconds : match_seconds;
+        if (!sim.start({}, config, factions)) {
             std::printf("开局失败\n");
             return 1;
         }
         std::array<AiBrain, kPlayers> brains;
         for (int p = 0; p < kPlayers; ++p) {
             // 固定种子：每个位置一个固定的 AI"性格"。
-            // 之前用随机种子，四个位置的胜率会随种子运气波动（P0 15% vs P3 27%），
-            // 那测的是运气不是平衡。
             brains[static_cast<std::size_t>(p)].reset(p,
                                                       0x5EEDu + static_cast<std::uint32_t>(p) * 977u);
         }
 
         int last_print = -100;
         int first_blood = -1;
+        const int fuse_tick = config.match_seconds * kTickHz + kRegionOvertimeTicks + 10;
         while (sim.phase() == MatchPhase::Playing) {
             for (auto& brain : brains) brain.update(sim);
             sim.advance();
@@ -185,7 +151,7 @@ int main(int argc, char** argv) {
                 last_print = sim.tick();
                 print_watch_line(sim);
             }
-            if (sim.tick() > sim.match_ticks() + 10) break;  // 保险丝（跟着本局时限走）
+            if (sim.tick() > fuse_tick) break;  // 保险丝：正常阶段 + 最长加时
         }
         if (first_blood > 0) {
             stats.total_first_blood += first_blood;
@@ -272,7 +238,7 @@ int main(int argc, char** argv) {
     }
 
     const double count = static_cast<double>(stats.matches);
-    std::printf("=== %d 局（4 人局）===\n", stats.matches);
+    std::printf("=== %d 局（4 人地区争夺）===\n", stats.matches);
     for (int p = 0; p < kPlayers; ++p) {
         std::printf("P%d 胜 %3d (%.1f%%)  ", p, stats.wins[static_cast<std::size_t>(p)],
                     100.0 * stats.wins[static_cast<std::size_t>(p)] / count);

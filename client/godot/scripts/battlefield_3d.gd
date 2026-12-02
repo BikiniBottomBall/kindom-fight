@@ -12,6 +12,7 @@ const GROUND_COLORS := [
 ]
 
 var _models := Models.new()
+var _factions: Array = []   # seat -> 颜色/阵营 id（S2C_Map 权威）
 var _camera: Camera3D
 var _terrain: MeshInstance3D
 var _terrain_material := ShaderMaterial.new()
@@ -103,6 +104,24 @@ func setup(field: Vector2, ground_marks: Texture2D) -> void:
 	_outline = ShaderMaterial.new()
 	_outline.shader = outline_shader
 	_outline.render_priority = 2
+
+
+func set_factions(alliances: Array) -> void:
+	_factions = alliances.duplicate()
+	for key in _structures.keys().duplicate():
+		var model: MeshInstance3D = _structures[key]
+		model.queue_free()
+		_structures.erase(key)
+	for id in _unit_groups.keys().duplicate():
+		_unit_groups[id].queue_free()
+		_unit_groups.erase(id)
+
+
+## 座位号只做命令/归属；实际颜色取 seat -> faction 映射。
+func _faction_index(owner: int) -> int:
+	if owner >= 0 and owner < _factions.size():
+		return int(_factions[owner])
+	return owner
 
 
 func set_camera(focus: Vector2, height: float) -> void:
@@ -238,7 +257,7 @@ func sync_structures(snapshot: Dictionary, bases: Array, player: int) -> void:
 func _structure(seen: Dictionary, key: String, category: String, kind: int, owner: int,
 		point: Vector2, target := {}, progress := 100) -> MeshInstance3D:
 	seen[key] = true
-	var mesh := _models.get_model(category, kind, owner)
+	var mesh := _models.get_model(category, kind, _faction_index(owner))
 	var model := _structures.get(key) as MeshInstance3D
 	if model == null:
 		model = _mesh_instance(mesh, Vector3.ZERO)
@@ -274,7 +293,7 @@ func sync_units(units: Array, squads: Dictionary) -> void:
 			group = Node3D.new()
 			add_child(group)
 			_unit_groups[id] = group
-		var mesh := _models.get_model("unit", int(unit.type), int(unit.owner))
+		var mesh := _models.get_model("unit", int(unit.type), _faction_index(int(unit.owner)))
 		while group.get_child_count() < total:
 			var part := MeshInstance3D.new()
 			part.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF

@@ -10,6 +10,8 @@ extends RefCounted
 const OUTPOST_KIND := 4
 const REGION_OBJECTIVE_KIND := 5
 const HOME_OUTPOST_KIND := 6
+const REGION_RESOURCE_KIND := 7
+const REGION_SNAPSHOT_VERSION := 1
 const VISION_CELL := 160
 const VISION_COLS := 30
 const VISION_ROWS := 20
@@ -137,7 +139,7 @@ static func parse(payload: PackedByteArray, prototype := false) -> Dictionary:
 		var progress := c.u8()
 		var capturer := c.u8() - 1
 		var flags := c.u8()
-		if kind > (HOME_OUTPOST_KIND if prototype else 3):
+		if kind > (REGION_RESOURCE_KIND if prototype else 3):
 			push_warning("节点 kind 异常=%d（快照解析可能错位）" % kind)
 			kind = 0
 		nodes.append({
@@ -192,6 +194,40 @@ static func parse(payload: PackedByteArray, prototype := false) -> Dictionary:
 		# 地区战附加字段（旧模式没有）：牌堆剩余张数
 		if snap.get("region_battle", false):
 			snap.prototype.deck_count = c.u8()
+
+	# 地区战扩展块（版本 1，8 字节）。旧服务端没有这一段：
+	# 不要退回旧玩法，main 会用它明确提示重新构建/重启服务端。
+	snap["region"] = {}
+	snap["region_extension"] = false
+	snap["region_missing_extension"] = false
+	snap["region_version"] = -1
+	if prototype and snap.get("region_battle", false):
+		if c.left() < 8:
+			snap["region_missing_extension"] = true
+		else:
+			var version := c.u8()
+			var region_territory := c.u8()
+			# 两个 u16 走现有游标：大端。设计稿正文的 little-endian 是笔误。
+			var region_resource := c.u16()
+			var region_earned := c.u16()
+			var region_unlock_flags := c.u8()
+			var region_forms := c.u8()
+			snap["region_version"] = version
+			snap["region"] = {
+				"territory": region_territory,
+				"resource": region_resource,
+				"earned": region_earned,
+				"passive_unlocked": (region_unlock_flags & 1) != 0,
+				"evolution_unlocked": (region_unlock_flags & 2) != 0,
+				"spear_form": region_forms & 3,
+				"archer_form": (region_forms >> 2) & 3,
+				"unlock_flags": region_unlock_flags,
+				"forms": region_forms,
+			}
+			snap["region_extension"] = version == REGION_SNAPSHOT_VERSION
+			if version != REGION_SNAPSHOT_VERSION:
+				push_warning("地区战快照扩展版本 %d，客户端只认 %d" % [
+					version, REGION_SNAPSHOT_VERSION])
 
 	snap["ok"] = c.ok
 	snap["error"] = c.error

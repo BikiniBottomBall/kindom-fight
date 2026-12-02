@@ -222,8 +222,7 @@ const char* to_string(PlayResult result) {
 
 bool Sim::start(const std::array<std::vector<int>, kPlayers>& decks, const MatchConfig& config,
                 const std::array<Alliance, kPlayers>& factions) {
-    if (config.region_battle && (!config.prototype || config.region_owner < -1 ||
-                                 config.region_owner >= kPlayers)) return false;
+    if (config.region_battle && !config.prototype) return false;
     for (int p = 0; p < kPlayers && !config.prototype; ++p) {
         const auto& deck = decks[static_cast<std::size_t>(p)];
         if (static_cast<int>(deck.size()) != kDeckSize) return false;
@@ -236,80 +235,111 @@ bool Sim::start(const std::array<std::vector<int>, kPlayers>& decks, const Match
             if (++copies[static_cast<std::size_t>(id)] > kMaxCardCopies) return false;
         }
     }
-    // 地区战：客户端可以交 12 张有序牌库；不交（AI/测试）就走默认推荐牌组。
-    if (config.region_battle) {
-        for (const auto& deck : decks) {
-            if (!deck.empty() && !valid_region_deck(deck)) return false;
-        }
-    }
+    // 地区战使用固定 6 张牌库，不再要求（也不再接受）战前构筑；decks 参数被忽略。
 
     config_ = config;
     if (config_.terrain_variant < 0 || config_.terrain_variant >= kTerrainVariants) {
         config_.terrain_variant = 0;
     }
 
-    // 地图：种子生成 → 先铺片区（城市/高资源/普通）→ 再随机挑 4 个降落点（避开片区）
+    // 地图：种子生成 → 铺片区/基地 → 清场 → 保证连通。
     terrain_ = Terrain(config_.terrain_variant, config_.spawn_seed);
-    if (config_.prototype) {
-        ResourceNode outpost;
-        outpost.kind = config_.region_battle ? NodeKind::RegionObjective : NodeKind::Outpost;
-        outpost.x = kCenter.x;
-        outpost.y = kCenter.y;
-        outpost.radius = kPrototypeOutpostRadius;
-        if (config_.region_battle) {
-            outpost.owner = config_.region_owner;
-            if (outpost.owner < 0) outpost.core_hp = outpost.core_max = kTowerHp;
-        }
-        nodes_.assign(1, outpost);
-    } else {
-        place_nodes(config_.spawn_seed, terrain_, nodes_);
-    }
-    std::vector<Terrain::SpawnAvoid> avoid_zones;
-    avoid_zones.reserve(nodes_.size());
-    for (const auto& node : nodes_) {
-        avoid_zones.push_back(Terrain::SpawnAvoid{node.x, node.y, node.radius});
-    }
-    if (config_.prototype) {
+    nodes_.clear();
+    if (config_.region_battle) {
+        // 地区争夺：固定基地 + 9 个资源点（中央 kind 5、八个 kind 7）+ 4 个家园标记（kind 6）。
         constexpr int dx = 1000;
         constexpr int dy = 700;
         base_pos_ = {Point{kCenter.x - dx, kCenter.y - dy}, Point{kCenter.x + dx, kCenter.y - dy},
                      Point{kCenter.x - dx, kCenter.y + dy}, Point{kCenter.x + dx, kCenter.y + dy}};
-    } else if (!Terrain::pick_spawns(config_.spawn_seed, terrain_, avoid_zones, base_pos_.data())) {
-        // 兜底：随机挑点失败就退回"四角内缩"，保证一定开得了局
-        const int mx = kFieldW / 5;
-        const int my = kFieldH / 5;
-        base_pos_ = {Point{mx, my}, Point{kFieldW - mx, my}, Point{mx, kFieldH - my},
-                     Point{kFieldW - mx, kFieldH - my}};
-    }
-    // 出生点周围清 5 格（400 像素）：出兵半径 640，别让玩家一点就"不能放在这里"
-    for (int p = 0; p < kPlayers; ++p) terrain_.clear_area(base_pos_[static_cast<std::size_t>(p)], 20);
-    if (config_.region_battle) {
+
+        const auto add_point = [&](int x, int y, NodeKind kind, int radius) {
+            ResourceNode node;
+            node.kind = kind;
+            node.x = x;
+            node.y = y;
+            node.radius = radius;
+            node.active = true;
+            nodes_.push_back(node);
+        };
+        add_point(kCenter.x, kCenter.y, NodeKind::RegionObjective, kRegionPointRadius);
+        // 四个靠近家园的资源点
+        add_point(kCenter.x - 450, kCenter.y - 315, NodeKind::RegionResource, kRegionPointRadius);
+        add_point(kCenter.x + 450, kCenter.y - 315, NodeKind::RegionResource, kRegionPointRadius);
+        add_point(kCenter.x - 450, kCenter.y + 315, NodeKind::RegionResource, kRegionPointRadius);
+        add_point(kCenter.x + 450, kCenter.y + 315, NodeKind::RegionResource, kRegionPointRadius);
+        // 四个夹在相邻基地之间的资源点
+        add_point(kCenter.x, kCenter.y - dy, NodeKind::RegionResource, kRegionPointRadius);
+        add_point(kCenter.x + dx, kCenter.y, NodeKind::RegionResource, kRegionPointRadius);
+        add_point(kCenter.x, kCenter.y + dy, NodeKind::RegionResource, kRegionPointRadius);
+        add_point(kCenter.x - dx, kCenter.y, NodeKind::RegionResource, kRegionPointRadius);
+        // 四个固定家园标记：只用于建造区域与 HUD，不计资源点。
         for (int p = 0; p < kPlayers; ++p) {
-            ResourceNode outpost;
-            outpost.kind = NodeKind::HomeOutpost;
-            outpost.x = base_pos_[p].x;
-            outpost.y = base_pos_[p].y;
-            outpost.radius = kPrototypeOutpostRadius;
-            outpost.owner = p;
-            nodes_.push_back(outpost);
+            add_point(base_pos_[static_cast<std::size_t>(p)].x,
+                      base_pos_[static_cast<std::size_t>(p)].y, NodeKind::HomeOutpost,
+                      kRegionHomeRadius);
+            nodes_.back().owner = p;
+        }
+
+        std::array<Point, kPlayers + 9> destinations{};
+        int destination_count = 0;
+        for (const ResourceNode& node : nodes_) {
+            terrain_.clear_area(Point{node.x, node.y}, node.radius / kTileSize + 2);
+            destinations[static_cast<std::size_t>(destination_count++)] = Point{node.x, node.y};
+        }
+        for (int p = 0; p < kPlayers; ++p) {
+            terrain_.clear_area(base_pos_[static_cast<std::size_t>(p)], 20);
+        }
+        terrain_.ensure_connected(destinations.data(), destination_count);
+    } else if (config_.prototype) {
+        ResourceNode outpost;
+        outpost.kind = NodeKind::Outpost;
+        outpost.x = kCenter.x;
+        outpost.y = kCenter.y;
+        outpost.radius = kPrototypeOutpostRadius;
+        nodes_.assign(1, outpost);
+        constexpr int dx = 1000;
+        constexpr int dy = 700;
+        base_pos_ = {Point{kCenter.x - dx, kCenter.y - dy}, Point{kCenter.x + dx, kCenter.y - dy},
+                     Point{kCenter.x - dx, kCenter.y + dy}, Point{kCenter.x + dx, kCenter.y + dy}};
+        for (int p = 0; p < kPlayers; ++p) {
+            terrain_.clear_area(base_pos_[static_cast<std::size_t>(p)], 20);
+        }
+    } else {
+        place_nodes(config_.spawn_seed, terrain_, nodes_);
+        std::vector<Terrain::SpawnAvoid> avoid_zones;
+        avoid_zones.reserve(nodes_.size());
+        for (const auto& node : nodes_) {
+            avoid_zones.push_back(Terrain::SpawnAvoid{node.x, node.y, node.radius});
+        }
+        if (!Terrain::pick_spawns(config_.spawn_seed, terrain_, avoid_zones, base_pos_.data())) {
+            // 兜底：随机挑点失败就退回"四角内缩"，保证一定开得了局
+            const int mx = kFieldW / 5;
+            const int my = kFieldH / 5;
+            base_pos_ = {Point{mx, my}, Point{kFieldW - mx, my}, Point{mx, kFieldH - my},
+                         Point{kFieldW - mx, kFieldH - my}};
+        }
+        for (int p = 0; p < kPlayers; ++p) {
+            terrain_.clear_area(base_pos_[static_cast<std::size_t>(p)], 20);
         }
     }
-    if (config_.prototype) {
+    if (config_.prototype && !config_.region_battle) {
         terrain_.clear_area(kCenter, kPrototypeOutpostRadius / kTileSize);
         const std::array<Point, kPlayers + 1> destinations{
             base_pos_[0], base_pos_[1], base_pos_[2], base_pos_[3], kCenter};
         terrain_.ensure_connected(destinations.data(), static_cast<int>(destinations.size()));
-    } else {
+    } else if (!config_.prototype) {
         terrain_.ensure_connected(base_pos_.data(), kPlayers);
     }
 
-    // 领地：开局每家一块一样大的基地领地（半径 12 格 ≈ 240 像素），之后靠占点扩张
+    // 领地：旧模式按基地半径铺；地区战完全由 region 模块按"家园 + 9 个点"重算。
     tile_owner_.assign(static_cast<std::size_t>(kCols * kRows), static_cast<std::int8_t>(-1));
-    for (int p = 0; p < kPlayers; ++p) {
-        claim_territory(p, base_pos_[static_cast<std::size_t>(p)].x,
-                        base_pos_[static_cast<std::size_t>(p)].y, kInitialTerritoryTiles);
+    if (!config_.region_battle) {
+        for (int p = 0; p < kPlayers; ++p) {
+            claim_territory(p, base_pos_[static_cast<std::size_t>(p)].x,
+                            base_pos_[static_cast<std::size_t>(p)].y, kInitialTerritoryTiles);
+        }
+        recount_territory();
     }
-    recount_territory();
 
     players_ = {};
     effects_.clear();
@@ -330,17 +360,27 @@ bool Sim::start(const std::array<std::vector<int>, kPlayers>& decks, const Match
     event_target_ = -1;
     next_event_tick_ = kEventFirstTick;
 
-    // 高战略点开局是"暗"的：5 分钟后才亮，逼着中后期去抢
+    // 高战略点是旧模式的"5 分钟后点亮"机制；地区战的所有资源点开局即可争夺。
     for (auto& node : nodes_) {
-        node.active = node.kind != NodeKind::Rich;
+        node.active = config_.region_battle || node.kind != NodeKind::Rich;
         node.surge_ticks = 0;
     }
 
     for (int p = 0; p < kPlayers; ++p) {
         PlayerState& state = players_[static_cast<std::size_t>(p)];
         state.alliance = factions[static_cast<std::size_t>(p)];
-        state.res = Resources{kStartManpower, kStartMateriel, kStartEnergy, kStartTech,
-                              kStartTerritory};
+        if (config_.region_battle) {
+            // 阵营完全相同：5200 核心、相同经济，只有颜色不同。
+            state.res = Resources{0, 0, 0, 0, kRegionHomeTerritory};
+            state.base_hp = kBaseHp;
+        } else {
+            state.res = Resources{kStartManpower, kStartMateriel, kStartEnergy, kStartTech,
+                                  kStartTerritory};
+            // 先锋军团：自家基地更硬
+            state.base_hp = state.alliance == Alliance::Vanguard
+                                ? kBaseHp * kVanguardHpPercent / 100
+                                : kBaseHp;
+        }
         state.manpower_acc = 0;
         state.materiel_acc = 0;
         state.energy_acc = 0;
@@ -349,28 +389,14 @@ bool Sim::start(const std::array<std::vector<int>, kPlayers>& decks, const Match
         state.materiel_frac = 0;
         state.energy_frac = 0;
         state.tech_frac = 0;
-        // 先锋军团：自家基地更硬
-        state.base_hp = state.alliance == Alliance::Vanguard
-                            ? kBaseHp * kVanguardHpPercent / 100
-                            : kBaseHp;
         state.base_cd = 0;
         state.eliminated = false;
-        if (config_.prototype) {
+        if (config_.region_battle) {
+            terrain_.clear_area(prototype_tower_site(p), 5);
+        } else if (config_.prototype) {
             const Point site = prototype_tower_site(p);
             terrain_.clear_area(site, 5);
-            if (config_.region_battle) {
-                // 地区战：用交上来的有序牌库；AI/测试走默认牌组。起手抽 5 张。
-                const auto& submitted = decks[static_cast<std::size_t>(p)];
-                const auto& fallback = p == 0 ? kRegionStarterDeck : kRegionAiDeck;
-                state.region_deck.assign(fallback.begin(), fallback.end());
-                if (!submitted.empty()) state.region_deck = submitted;
-                state.region_hand.assign(kRegionHandSize, -1);
-                for (int slot = 0; slot < kRegionHandSize; ++slot) {
-                    state.region_hand[static_cast<std::size_t>(slot)] = draw_region_card(state);
-                }
-            } else {
-                state.rotation.assign(kPrototypeCards.begin(), kPrototypeCards.end());
-            }
+            state.rotation.assign(kPrototypeCards.begin(), kPrototypeCards.end());
         } else {
             state.rotation = decks[static_cast<std::size_t>(p)];
         }
@@ -379,8 +405,13 @@ bool Sim::start(const std::array<std::vector<int>, kPlayers>& decks, const Match
         reset_towers(p);
     }
 
-    // 领地资源要在所有玩家状态初始化之后再算一次（上面的 res 赋值会把开局领地冲掉）
-    recount_territory();
+    // 地区战：家园归属、固定牌库、起手三张、领地掩码都在 region 模块里一次建好。
+    if (config_.region_battle) {
+        region_.begin(*this);
+    } else {
+        // 领地资源要在所有玩家状态初始化之后再算一次（上面的 res 赋值会把开局领地冲掉）
+        recount_territory();
+    }
 
     phase_ = MatchPhase::Playing;
     return true;
@@ -393,6 +424,10 @@ void Sim::reset_towers(int p) {
 
 int Sim::tower_cap(int player) const {
     if (player < 0 || player >= kPlayers) return 0;
+    if (config_.region_battle) {
+        // 每个己方区域（家园 + 每个资源点）最多一座箭塔。
+        return std::max(1, region_.state(player).territory);
+    }
     if (config_.prototype) return 3;
     const PlayerState& state = players_[static_cast<std::size_t>(player)];
     int cap = kTowerCapBase + state.res.territory / kTowerCapPerTiles;
@@ -658,30 +693,9 @@ PlayResult Sim::play_card(int player, int slot, int x, int y) {
     return PlayResult::Ok;
 }
 
-bool Sim::valid_region_deck(const std::vector<int>& deck) {
-    if (static_cast<int>(deck.size()) != kRegionDeckSize) return false;
-    std::array<int, kPrototypeCardCount> copies{};
-    for (const int id : deck) {
-        if (!is_region_deck_card(id)) return false;
-        if (++copies[static_cast<std::size_t>(id)] > kMaxCardCopies) return false;
-    }
-    return true;
-}
-
-int Sim::draw_region_card(PlayerState& state) const {
-    if (state.region_deck.empty()) return -1;
-    const int card_id = state.region_deck.front();
-    state.region_deck.erase(state.region_deck.begin());
-    return card_id;
-}
-
-void Sim::return_region_card(PlayerState& state, int card_id) const {
-    if (card_id >= 0) state.region_deck.push_back(card_id);
-}
-
 int Sim::region_deck_count(int player) const {
     if (player < 0 || player >= kPlayers) return 0;
-    return static_cast<int>(players_[static_cast<std::size_t>(player)].region_deck.size());
+    return region_.deck_count(player);
 }
 
 std::vector<int> Sim::prototype_squad_slots(int player) const {
@@ -696,62 +710,47 @@ std::vector<int> Sim::prototype_squad_slots(int player) const {
 
 PlayResult Sim::play_region_card(int player, int slot, int x, int y) {
     PlayerState& state = players_[static_cast<std::size_t>(player)];
-    if (slot < 0 || slot >= static_cast<int>(state.region_hand.size())) return PlayResult::BadSlot;
-    const int card_id = state.region_hand[static_cast<std::size_t>(slot)];
+    if (state.eliminated) return PlayResult::NotPlaying;
+    const int card_id = region_.hand_card(player, slot);
     if (card_id < 0) return PlayResult::BadSlot;
+    if (!region_is_region_card(card_id)) return PlayResult::UnknownCard;
+    const int cost = region_ap_cost(card_id);
+    if (!region_.can_spend_ap(player, cost)) return PlayResult::NotEnoughResources;
     const CardDef& def = prototype_card_def(card_id);
-    // 科技门槛按卡种判，不再按固定槽位（手牌是动态的，槽位不再代表卡的身份）。
-    if (card_id == kPrototypeArcherCard && !prototype_barracks_online(player)) {
-        return PlayResult::Locked;
-    }
-    const bool needs_lab = card_id == kPrototypeHeroCard || card_id == kPrototypeWallCard ||
-                           card_id == kPrototypeStormCard;
-    if (needs_lab && !prototype_building_online(player, BuildingType::Lab)) return PlayResult::Locked;
-    const int cost = prototype_card_cost(card_id);
-    if (prototype_resource(player) < cost) return PlayResult::NotEnoughResources;
-    const bool hero = card_id == kPrototypeHeroCard;
-    if (hero || def.kind == CardKind::Spell) {
-        if (!can_place(player, CardKind::Spell, x, y)) return PlayResult::BadPlacement;
-        if (!prototype_visible(player, x, y)) return PlayResult::NoVision;
-        if (hero && (!terrain_.passable(x, y) ||
-            (!can_place(player, CardKind::Unit, x, y) &&
-             std::none_of(state.units.begin(), state.units.end(), [&](const Unit& unit) {
-                 return unit.hp > 0 && dist2(x, y, unit.x, unit.y) <= 260 * 260;
-             })))) return PlayResult::BadPlacement;
-        if (def.spell == SpellKind::Barricade && !can_place_barricade(make_barricade(player, x, y))) {
-            return PlayResult::BadPlacement;
+    if (def.kind != CardKind::Unit) return PlayResult::UnknownCard;
+    // 部署位置沿用既有"基地附近 + 可通行地面"规则；地区规则不再额外限制。
+    if (!can_place(player, CardKind::Unit, x, y)) return PlayResult::BadPlacement;
+
+    // 兵团句柄取最小空闲号，和手牌槽位解耦：补牌/进化不影响已部署兵团的指令目标。
+    int handle = -1;
+    for (int candidate = 0; candidate < kRegionMaxSquads; ++candidate) {
+        if (prototype_squad(player, candidate) == nullptr) {
+            handle = candidate;
+            break;
         }
-    } else if (!can_place(player, def.kind, x, y)) {
-        return PlayResult::BadPlacement;
     }
-    if (def.kind == CardKind::Unit) {
-        // 兵团句柄取最小空闲号，和手牌槽位解耦：补牌/换牌不影响已部署兵团的指令目标。
-        int handle = -1;
-        for (int candidate = 0; candidate < kRegionMaxSquads; ++candidate) {
-            if (prototype_squad(player, candidate) == nullptr) {
-                handle = candidate;
-                break;
-            }
-        }
-        if (handle < 0) return PlayResult::TooManyUnits;
-        Unit squad;
-        squad.id = next_unit_id_++;
-        squad.owner = player;
-        squad.type = def.unit;
-        squad.x = squad.order_x = x;
-        squad.y = squad.order_y = y;
-        squad.hp = squad.max_hp = unit_stat(def.unit).hp * def.count * unit_hp_percent(player) / 100;
-        squad.squad_slot = handle;
-        squad.squad_members = def.count;
-        squad.card_id = card_id;  // 这张卡实例留在场外，只有该兵团全灭才回牌堆
-        state.units.push_back(squad);
-        if (hero) apply_spell(player, def, x, y);
-    } else {
-        apply_spell(player, def, x, y);
-        return_region_card(state, card_id);  // 一次性战术：结算后回队尾
-    }
-    state.prototype_resource = prototype_resource(player) - cost;
-    state.region_hand[static_cast<std::size_t>(slot)] = draw_region_card(state);  // 出牌补一张
+    if (handle < 0) return PlayResult::TooManyUnits;
+
+    const RegionDeployedStats stats =
+        region_deployed_stats(region_.state(player), def.unit);
+    Unit squad;
+    squad.id = next_unit_id_++;
+    squad.owner = player;
+    squad.type = def.unit;
+    squad.x = squad.order_x = x;
+    squad.y = squad.order_y = y;
+    squad.hp = squad.max_hp = stats.hp * def.count;
+    squad.squad_slot = handle;
+    squad.squad_members = def.count;
+    squad.card_id = card_id;  // 这张牌的身份留在场外，只有该兵团全灭才回牌堆
+    squad.dmg_override = stats.dmg;
+    squad.range_override = stats.range;
+    squad.atk_ticks_override = stats.atk_ticks;
+    squad.speed_override = stats.speed;
+    state.units.push_back(squad);
+
+    region_.spend_ap(player, cost);
+    region_.consume_hand(*this, player, slot);
     return PlayResult::Ok;
 }
 
@@ -1040,26 +1039,31 @@ bool Sim::pick_target(int p, const Unit& unit, int aggro, Target& out) const {
     if (found) return true;
 
     // 顺路占点：身边 900 像素内有能占的资源点就先去占，没有才去打建筑/基地。
-    // 不加这条的话，部队只会往敌方基地直线走，地图上的资源点永远没人抢。
-    int node_best = 900 * 900;
-    const ResourceNode* chosen = nullptr;
-    for (const auto& node : nodes_) {
-        if (!node.active || node.owner == p) continue;
-        // 个人据点只是基地位置节点，不参与"顺路占点"的牵引，否则部队会绕回敌方基地原地。
-        if (config_.region_battle && node.kind == NodeKind::HomeOutpost) continue;
-        const int d = dist2(unit.x, unit.y, node.x, node.y);
-        if (d < node_best) {
-            node_best = d;
-            chosen = &node;
+    // 但地区战里已经下过 Attack 指令的兵团必须服从指令：否则站在敌方核心旁边时，
+    // 会被附近一个未占领资源点"顺路"拽走，导致谁也不去拆核心（对局全部拖到超时）。
+    const bool ordered_region_squad =
+        config_.region_battle && unit.squad_slot >= 0 && unit.squad_order == SquadOrder::Attack;
+    if (!ordered_region_squad) {
+        int node_best = 900 * 900;
+        const ResourceNode* chosen = nullptr;
+        for (const auto& node : nodes_) {
+            if (!node.active || node.owner == p) continue;
+            // 家园标记不是资源点，不参与"顺路占点"的牵引。
+            if (node.kind == NodeKind::HomeOutpost) continue;
+            const int d = dist2(unit.x, unit.y, node.x, node.y);
+            if (d < node_best) {
+                node_best = d;
+                chosen = &node;
+            }
         }
-    }
-    if (chosen != nullptr) {
-        out.kind = Target::Kind::Node;
-        out.owner = chosen->owner;
-        out.index = 0;
-        out.x = chosen->x;
-        out.y = chosen->y;
-        return true;
+        if (chosen != nullptr) {
+            out.kind = Target::Kind::Node;
+            out.owner = chosen->owner;
+            out.index = 0;
+            out.x = chosen->x;
+            out.y = chosen->y;
+            return true;
+        }
     }
 
     return pick_building_target(p, unit, out);
@@ -1068,7 +1072,7 @@ bool Sim::pick_target(int p, const Unit& unit, int aggro, Target& out) const {
 void Sim::apply_damage(int p, Unit& attacker, const Target& target) {
     (void)p;
     const UnitStat& stat = unit_stat(attacker.type);
-    int dmg = stat.dmg;
+    int dmg = attacker.dmg_override > 0 ? attacker.dmg_override : stat.dmg;
     if (attacker.squad_slot >= 0) {
         const int members = (attacker.hp * attacker.squad_members + attacker.max_hp - 1) / attacker.max_hp;
         dmg *= members;
@@ -1076,11 +1080,11 @@ void Sim::apply_damage(int p, Unit& attacker, const Target& target) {
     if (attacker.buff_ticks > 0) dmg = dmg * 140 / 100;
     dmg = dmg * terrain_.damage_percent(attacker.x, attacker.y) / 100;
 
-    // 打建筑加成：普通单位 130%，攻城车 260%。
-    // 130% 是调出来的：150% 时前 20 秒就能推掉一家，100% 时塔又太硬、对局拖到超时。
-    // 只有攻城兵能有效拆建筑：普通兵 35%，攻城兵 300%
-    const int siege_percent = is_siege_unit(attacker.type) ? kSiegeBuildingDamagePercent
-                                                           : kNormalBuildingDamagePercent;
+    // 地区战的常规兵团负责拆建筑。旧规则包含专职攻城兵，保留各自的倍率。
+    const int regular_building_damage = config_.region_battle
+        ? kRegionBuildingDamagePercent : kNormalBuildingDamagePercent;
+    const int siege_percent = is_siege_unit(attacker.type)
+        ? kSiegeBuildingDamagePercent : regular_building_damage;
     // 地区战加时：全体兵团对玩家基地 / 塔 / 建筑的攻城伤害 +50%。
     // 两个攻城倍率在同一个表达式里相乘、最后只做一次整数除法，
     // 避免先把 35%×150% 截成 52% 再乘（35%×150% 应为 52.5%）。
@@ -1409,9 +1413,13 @@ int Sim::energy_percent(int player) const {    return 100 + (tree_taken(player, 
 PlayResult Sim::upgrade(int player, int node) {
     if (phase_ != MatchPhase::Playing) return PlayResult::NotPlaying;
     if (player < 0 || player >= kPlayers) return PlayResult::NotPlaying;
-    if (node < 0 || node >= kTreeNodeCount) return PlayResult::BadSlot;
     PlayerState& state = players_[static_cast<std::size_t>(player)];
     if (state.eliminated) return PlayResult::NotPlaying;
+    if (config_.region_battle) {
+        // 地区战的 C2S_Upgrade 一个字节 = 进化分支 0..3；旧成长树/天赋不参与。
+        return region_.evolve(*this, player, node);
+    }
+    if (node < 0 || node >= kTreeNodeCount) return PlayResult::BadSlot;
     if (config_.prototype) {
         if (node < 0 || node > 1) return PlayResult::BadSlot;
         if (state.prototype_talent != 0 || !prototype_tower_online(player)) return PlayResult::Locked;
@@ -1428,6 +1436,7 @@ PlayResult Sim::upgrade(int player, int node) {
     return PlayResult::Ok;
 }
 int Sim::building_cap(int player) const {
+    if (config_.region_battle) return 0;  // 地区战没有经济建筑
     if (config_.prototype) return 3;
     const PlayerState& state = players_[static_cast<std::size_t>(player)];
     const int hub = tree_taken(player, static_cast<int>(TreeNode::EconomyHub)) ? 1 : 0;
@@ -1449,6 +1458,7 @@ PlayResult Sim::discard(int player, int slot) {
 }
 
 PlayResult Sim::set_building_unit(int player, int index, int unit_type) {
+    if (config_.region_battle) return PlayResult::Locked;  // 旧兵营路径不参与地区战
     if (phase_ != MatchPhase::Playing) return PlayResult::NotPlaying;
     if (player < 0 || player >= kPlayers) return PlayResult::NotPlaying;
     PlayerState& state = players_[static_cast<std::size_t>(player)];
@@ -1482,6 +1492,7 @@ PlayResult Sim::set_building_unit(int player, int index, int unit_type) {
 }
 
 PlayResult Sim::set_building_rally(int player, int index, int x, int y) {
+    if (config_.region_battle) return PlayResult::Locked;  // 旧兵营路径不参与地区战
     if (phase_ != MatchPhase::Playing) return PlayResult::NotPlaying;
     if (player < 0 || player >= kPlayers) return PlayResult::NotPlaying;
     PlayerState& state = players_[static_cast<std::size_t>(player)];
@@ -1524,6 +1535,7 @@ Point Sim::prototype_tower_site(int player) const {
 }
 
 int Sim::prototype_capacity(int player) const {
+    if (config_.region_battle) return region_.ap_cap(player);
     const bool holds_outpost = config_.prototype && nodes_.front().owner == player;
     return 1 + static_cast<int>(prototype_tower_online(player)) + static_cast<int>(holds_outpost);
 }
@@ -1547,6 +1559,7 @@ bool Sim::prototype_building_online(int player, BuildingType type) const {
 }
 
 int Sim::prototype_resource(int player) const {
+    if (config_.region_battle) return region_.ap(player);
     return std::min(this->player(player).prototype_resource, prototype_capacity(player));
 }
 
@@ -1559,6 +1572,7 @@ const Unit* Sim::prototype_squad(int player, int slot) const {
 }
 
 int Sim::prototype_card_id(int player, int slot) const {
+    if (config_.region_battle) return region_.hand_card(player, slot);
     if (slot != 0) return kPrototypeCards[static_cast<std::size_t>(slot)];
     const Unit* squad = prototype_squad(player, slot);
     if (squad) {
@@ -1575,8 +1589,15 @@ int Sim::prototype_card_id(int player, int slot) const {
 PlayResult Sim::order_prototype_squad(int player, int slot, SquadOrder order, int x, int y) {
     if (!config_.prototype || phase_ != MatchPhase::Playing || player < 0 || player >= kPlayers ||
         eliminated(player)) return PlayResult::NotPlaying;
-    if ((slot != 0 && slot != 1 && slot != kPrototypeHeroSlot) ||
-        order > SquadOrder::Retreat) return PlayResult::BadSlot;
+    if (config_.region_battle) {
+        // 地区战：兵团句柄 0..5（和手牌槽位解耦）。
+        if (slot < 0 || slot >= kRegionMaxSquads || order > SquadOrder::Retreat) {
+            return PlayResult::BadSlot;
+        }
+    } else if ((slot != 0 && slot != 1 && slot != kPrototypeHeroSlot) ||
+               order > SquadOrder::Retreat) {
+        return PlayResult::BadSlot;
+    }
     if (order == SquadOrder::Retreat) {
         const Point base = base_position(player);
         x = base.x;
@@ -1601,6 +1622,7 @@ PlayResult Sim::order_prototype_squad(int player, int slot, SquadOrder order, in
 }
 
 PlayResult Sim::build_prototype_barracks(int player, int x, int y) {
+    if (config_.region_battle) return PlayResult::Locked;  // 地区战没有兵营建造
     if (!config_.prototype || phase_ != MatchPhase::Playing || player < 0 || player >= kPlayers) {
         return PlayResult::NotPlaying;
     }
@@ -1626,6 +1648,11 @@ PlayResult Sim::build_prototype_support(int p, PrototypeBuild build, int x, int 
     if (!config_.prototype || phase_ != MatchPhase::Playing || p < 0 || p >= kPlayers || eliminated(p)) {
         return PlayResult::NotPlaying;
     }
+    if (config_.region_battle) {
+        // 地区战只有 kind 2 Arrow：2 AP，每个己方区域一座，12 秒单体施工。
+        if (build != PrototypeBuild::Arrow) return PlayResult::Locked;
+        return build_region_arrow_tower(p, x, y);
+    }
     if (build == PrototypeBuild::Arrow || build == PrototypeBuild::Frost) {
         return build_tower(p, x, y, build == PrototypeBuild::Arrow ? TowerKind::Arrow : TowerKind::Frost);
     }
@@ -1650,6 +1677,36 @@ PlayResult Sim::build_prototype_support(int p, PrototypeBuild build, int x, int 
     const int id = scout ? 32 + static_cast<int>(state.alliance) : card_pool(state.alliance)[3];
     spawn_building(p, card_def(id), x, y);
     state.build_ready_tick = tick_ + kPrototypeBuildCooldown;
+    return PlayResult::Ok;
+}
+
+PlayResult Sim::build_region_arrow_tower(int player, int x, int y) {
+    PlayerState& state = players_[static_cast<std::size_t>(player)];
+    if (state.eliminated) return PlayResult::NotPlaying;
+    const ResourceNode* owned = region_.owned_region_at(*this, player, x, y);
+    if (owned == nullptr) return PlayResult::BadPlacement;
+    if (region_.towers_in_region(*this, player, *owned) > 0) {
+        return PlayResult::TooManyBuildings;  // 每块己方领地（家园或资源点）一座
+    }
+    if (!region_.can_spend_ap(player, kRegionArrowCost)) {
+        return PlayResult::NotEnoughResources;
+    }
+    if (!footprint_ok(player, x, y, true)) return PlayResult::BadPlacement;
+
+    Tower tower;
+    tower.owner = player;
+    tower.kind = TowerKind::Arrow;
+    tower.id = next_tower_id_++;
+    tower.x = x;
+    tower.y = y;
+    tower.max_hp = 460;  // 与旧 Arrow 塔一致；地区战阵营不提供数值加成
+    tower.hp = std::max(1, tower.max_hp * kTowerSiteHpPercent / 100);
+    // 每座塔自己的 12 秒施工窗口；没有全局建造冷却。
+    tower.build_total = kRegionArrowTowerBuildTicks;
+    tower.build_ticks = 0;
+    tower.cd = 0;
+    state.towers.push_back(tower);
+    region_.spend_ap(player, kRegionArrowCost);
     return PlayResult::Ok;
 }
 
@@ -1716,6 +1773,7 @@ bool Sim::prototype_visible(int p, int x, int y) const {
 }
 
 int Sim::prototype_regen_ticks(int p) const {
+    if (config_.region_battle) return kRegionApBaselineTicks;
     return weather_ == Weather::Storm && player(p).alliance == Alliance::Order
         ? 3 * kTickHz : kPrototypeResourceTicks;
 }
@@ -1814,6 +1872,7 @@ void Sim::tick_prototype_battlefield() {
 }
 
 PlayResult Sim::build_tower(int player, int x, int y, TowerKind kind) {
+    if (config_.region_battle) return PlayResult::Locked;  // 地区战只走 C2S_PrototypeBuild 的 Arrow
     if (phase_ != MatchPhase::Playing) return PlayResult::NotPlaying;
     if (player < 0 || player >= kPlayers) return PlayResult::NotPlaying;
     PlayerState& state = players_[static_cast<std::size_t>(player)];
@@ -1912,6 +1971,7 @@ PlayResult Sim::repair(int player, int kind, int index) {
     return PlayResult::Ok;
 }
 PlayResult Sim::demolish(int player, int kind, int index) {
+    if (config_.region_battle) return PlayResult::Locked;  // 旧工具栏命令不得影响新对局
     if (phase_ != MatchPhase::Playing) return PlayResult::NotPlaying;
     if (player < 0 || player >= kPlayers) return PlayResult::NotPlaying;
     PlayerState& state = players_[static_cast<std::size_t>(player)];
@@ -2292,66 +2352,8 @@ void Sim::tick_node_guard(ResourceNode& node) {
     }
 }
 
-void Sim::tick_region_objectives() {
-    if (tick_ < opening_ticks()) return;
-
-    // 地区战里除中央外只有个人据点（HomeOutpost）：它们只是基地位置节点，
-    // 不参与站圈占领、不转让领地、也不淘汰。这里把它们的状态固定成"不可占"。
-    for (std::size_t i = 1; i < nodes_.size(); ++i) {
-        ResourceNode& home = nodes_[i];
-        if (home.kind != NodeKind::HomeOutpost) continue;
-        home.contested = false;
-        home.capturer = -1;
-        home.progress = 0;
-    }
-
-    auto& objective = nodes_.front();
-    if (objective.core_hp > 0) tick_node_guard(objective);
-
-    // 中央沿用现有占领规则：单方驻留 5 秒，交战时暂停进度。
-    std::array<bool, kPlayers> present{};
-    int occupants = 0;
-    int sole = -1;
-    for (int p = 0; p < kPlayers; ++p) {
-        if (eliminated(p)) continue;
-        const auto& units = player(p).units;
-        present[p] = std::any_of(units.begin(), units.end(), [&](const Unit& unit) {
-            return unit.hp > 0 &&
-                   dist2(unit.x, unit.y, objective.x, objective.y) <= objective.radius * objective.radius;
-        });
-        if (present[p]) {
-            ++occupants;
-            sole = p;
-        }
-    }
-    objective.contested = occupants > 1;
-    if (objective.capturer >= 0 && !present[objective.capturer]) {
-        objective.capturer = -1;
-        objective.progress = 0;
-    }
-    if (occupants == 1 && sole != objective.owner) {
-        objective.capturer = sole;
-        if (++objective.progress >= kNodeCaptureTicks) {
-            // 换主只提供行动点上限 +1（prototype_capacity），不结束比赛。
-            objective.owner = sole;
-            objective.core_hp = 0;
-            objective.capturer = -1;
-            objective.progress = 0;
-        }
-    }
-
-    if (objective.owner >= 0 && eliminated(objective.owner)) {
-        objective.owner = -1;
-        objective.progress = 0;
-        objective.capturer = -1;
-    }
-}
-
 void Sim::tick_nodes() {
-    if (config_.region_battle) {
-        tick_region_objectives();
-        return;
-    }
+    if (config_.region_battle) return;  // 地区战由 region 模块接管占领/经济
     for (auto& node : nodes_) {
         // 高战略点 5 分钟后点亮；亮之前不能占
         if (!node.active && tick_ >= kRichActivateSeconds * kTickHz) node.active = true;
@@ -2823,15 +2825,43 @@ void Sim::tick_units(int p) {
         }
 
         const UnitStat& stat = unit_stat(unit.type);
+        const int attack_range = unit.range_override > 0 ? unit.range_override : stat.range;
+        const int attack_ticks = unit.atk_ticks_override > 0 ? unit.atk_ticks_override
+                                                             : stat.atk_ticks;
         Target target;
         const bool squad = unit.squad_slot >= 0;
         const bool retreating = squad && unit.squad_order == SquadOrder::Retreat;
-        const bool has_target = !retreating && pick_target(p, unit, stat.aggro * range_percent() / 100, target);
+        // 地区战的索敌半径不能小于实际射程：长射弓手 302 射程时，
+        // 旧的 260 索敌会让它走到更近才开火，升级等于没生效。
+        int aggro = stat.aggro;
+        if (config_.region_battle && unit.range_override > aggro) aggro = unit.range_override;
+        bool has_target =
+            !retreating && pick_target(p, unit, aggro * range_percent() / 100, target);
+        // 明确下令攻打核心时，向目标推进，不被附近交战拉离路线。
+        // 能打到沿途箭塔时可以先拆塔。抵达核心射程后优先攻击核心。
+        if (config_.region_battle && squad && unit.squad_order == SquadOrder::Attack &&
+            unit.order_x >= 0) {
+            const int range_squared = attack_range * attack_range;
+            for (int enemy = 0; enemy < kPlayers; ++enemy) {
+                if (!hostile(p, enemy) || base_hp(enemy) <= 0) continue;
+                const Point core = base_position(enemy);
+                if (dist2(unit.order_x, unit.order_y, core.x, core.y) >
+                    kRegionCoreOrderRadius * kRegionCoreOrderRadius) continue;
+                const bool in_range_of_core = dist2(unit.x, unit.y, core.x, core.y) <= range_squared;
+                const bool in_range_of_tower = has_target && target.kind == Target::Kind::Tower &&
+                    dist2(unit.x, unit.y, target.x, target.y) <= range_squared;
+                if (in_range_of_core || !in_range_of_tower) {
+                    target = Target{Target::Kind::Base, enemy, 0, core.x, core.y};
+                    has_target = true;
+                }
+                break;
+            }
+        }
         if (has_target && target.kind != Target::Kind::Node &&
-            isqrt(dist2(unit.x, unit.y, target.x, target.y)) <= stat.range) {
+            isqrt(dist2(unit.x, unit.y, target.x, target.y)) <= attack_range) {
             if (unit.cd == 0) {
                 apply_damage(p, unit, target);
-                unit.cd = stat.atk_ticks;
+                unit.cd = attack_ticks;
             }
             continue;
         }
@@ -2866,7 +2896,8 @@ void Sim::tick_units(int p) {
 
         // stat.speed 的单位是「像素/秒」，每 tick 只能走整数像素：
         // 用 move_acc 把余数攒起来，平均速度才等于表里的数值。
-        int speed_per_second = stat.speed * terrain_.speed_percent(unit.x, unit.y) / 100;
+        int speed_per_second = (unit.speed_override > 0 ? unit.speed_override : stat.speed) *
+                               terrain_.speed_percent(unit.x, unit.y) / 100;
         if (unit.slow_ticks > 0) speed_per_second = speed_per_second / 2;
         if (unit.buff_ticks > 0) speed_per_second = speed_per_second * 120 / 100;
         speed_per_second = speed_per_second * kMarchSpeedPercent / 100;
@@ -3024,20 +3055,17 @@ void Sim::eliminate(int p) {
     state.buildings.clear();
     if (config_.region_battle) {
         state.towers.clear();
-        // 地区战：领地占有归中立；个人据点只是基地位置节点，淘汰后 owner = -1。
-        // 顺势清掉中央归属，其他方可以继续争夺（中央核心/炮台的既有行为不变）。
-        for (auto& owner : tile_owner_) {
-            if (owner == static_cast<std::int8_t>(p)) owner = -1;
-        }
+        // 地区战：所有控制的资源点 / 家园立即中立，领地与经济清空，掩码重建。
         for (auto& node : nodes_) {
             if (node.owner != p) continue;
             node.owner = -1;
             node.progress = 0;
             node.capturer = -1;
             node.contested = false;
+            node.ap_ticks = 0;
+            node.evo_ticks = 0;
         }
-        // 立刻重算并刷新所有领地掩码，下一帧 snapshot/territory 就是同步后的状态。
-        recount_territory();
+        region_.on_eliminated(*this, p);
     } else {
         for (auto& tower : state.towers) tower.hp = 0;
     }
@@ -3062,17 +3090,21 @@ void Sim::advance() {
     if (tick_ % 20 == 1) rebuild_flow();
 
     const int production_rounds = (tick_ >= kLateGameTick) ? 2 : 1;
-    for (int p = 0; p < kPlayers; ++p) {
-        if (players_[static_cast<std::size_t>(p)].eliminated) continue;
-        for (int round = 0; round < production_rounds; ++round) tick_production(p);
+    if (!config_.region_battle) {
+        for (int p = 0; p < kPlayers; ++p) {
+            if (players_[static_cast<std::size_t>(p)].eliminated) continue;
+            for (int round = 0; round < production_rounds; ++round) tick_production(p);
+        }
     }
     tick_construction();
     tick_engineers();
     for (int p = 0; p < kPlayers; ++p) tick_towers(p);
     for (int p = 0; p < kPlayers; ++p) tick_base(p);
     tick_nodes();
+    // 地区战：占领 + 独立 AP / 进化时钟（每 tick 一次）。
+    if (config_.region_battle) region_.tick(*this);
     if (phase_ == MatchPhase::Finished) return;
-    if (config_.prototype) {
+    if (config_.prototype && !config_.region_battle) {
         for (int p = 0; p < kPlayers; ++p) {
             auto& state = players_[static_cast<std::size_t>(p)];
             if (state.eliminated) continue;
@@ -3094,10 +3126,10 @@ void Sim::advance() {
 
     for (int p = 0; p < kPlayers; ++p) {
         PlayerState& state = players_[static_cast<std::size_t>(p)];
-        // 地区战：兵团全灭 -> 这张兵团卡回牌堆队尾，之后才可能再抽到。
+        // 地区战：兵团全灭 -> 这张兵团卡回牌堆队尾，并补满空手牌槽。
         if (config_.region_battle) {
             for (const Unit& unit : state.units) {
-                if (unit.hp <= 0) return_region_card(state, unit.card_id);
+                if (unit.hp <= 0) region_.on_unit_death(*this, p, unit.card_id);
             }
         }
         state.units.erase(
