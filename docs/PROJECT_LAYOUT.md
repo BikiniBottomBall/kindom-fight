@@ -18,20 +18,22 @@ Cpp_Game_ Work/
 │  ├─ rts_server.cpp        服务端入口（--port / --fast / --no-ai / --prototype）
 │  ├─ rts_bench.cpp         批量对局跑分（平衡性/节奏回归）
 │  ├─ serve_wsl.sh          WSL 里编译 + 启动
-│  ├─ gen_art.py            生成占位美术（Pillow，像素风）
+│  ├─ gen_sfx.py            生成客户端 WAV 音效
 │  ├─ tick_probe.py         量服务端 tick 速率（排查"游戏变快"）
 │  ├─ speed_probe.cpp       量单位真实移速（排查速度和表里不一致）
 │  └─ smoke_rts.py          协议级冒烟测试
 ├─ client/godot/            Godot 4 表现层（只负责画和发意图，不含规则）
 │  ├─ scripts/main.gd       总控：连服务器、界面、手牌、成长树、拆除、--uitest
-│  ├─ scripts/board.gd      战场绘制：地形烘焙、单位/建筑、相机、小地图
+│  ├─ scripts/board.gd      镜头交互、坐标换算、战术标记与标签
+│  ├─ scripts/battlefield_3d.gd   45° 正交相机、地形、模型与建筑拾取
+│  ├─ scripts/battle_models.gd   低模兵种、建筑、基地和据点
 │  ├─ scripts/prototype_panel.gd  原型面板：兵团牌 / 建造 / 下令 / 盟约
 │  ├─ scripts/card_view.gd  卡牌自绘控件 + 抽牌/出牌动画
-│  ├─ scripts/art.gd        美术加载器（缺图自动回退到色块）
+│  ├─ scripts/ui_style.gd   2D 界面面板和按钮样式
 │  ├─ scripts/kf_net.gd     网络（收发帧、断线重连）
-│  ├─ assets/               **美术资源**：替换这里即可，见下
-│  └─ tests/                GDScript 协议测试
-├─ tests/                   C++ 单测（140 个，包含模拟/协议/地形/卡牌/原型）
+│  ├─ assets/sfx/           客户端音效
+│  └─ tests/                协议、快照与战场投影测试
+├─ tests/                   C++ 单测（149 个，包含模拟、协议、地形与地区战）
 ├─ docs/                    设计文档 + ADR + 截图
 ├─ build*/                  编译产物（已 gitignore）
 └─ run-demo.cmd / demo.ps1  一键启动（本机服务端 + Godot 客户端；--prototype 进兵团原型）
@@ -50,25 +52,21 @@ Cpp_Game_ Work/
 | 建筑数量上限公式 | `Sim::building_cap` |
 | 建造时间/工程兵加成 | `types.h` 的 `kBuildTicks` / `kEngineerBuildBonus` |
 | 界面布局 / 文案 | `client/godot/scripts/main.gd` |
-| 战场绘制 / 相机 / 小地图 | `client/godot/scripts/board.gd` |
+| 镜头输入和战术标记 | `client/godot/scripts/board.gd` |
 | 原型模式规则（资源/兵团/命令/据点/盟约） | `src/rts/sim.cpp` 的 `prototype_*` + `types.h` 的 `kPrototype*` |
 | 原型面板按钮排布 | `client/godot/scripts/prototype_panel.gd` |
 | 音效/音乐 | 见下面「音频」一节 |
-| 美术 | `client/godot/assets/`（见 `client/godot/assets/README.md`） |
+| 地形色彩与摆件 | `client/godot/scripts/battlefield_3d.gd` |
+| 兵种和建筑低模 | `client/godot/scripts/battle_models.gd` |
+| 卡面和界面样式 | `client/godot/scripts/card_view.gd` 与 `client/godot/scripts/ui_style.gd` |
 
-## 美术：怎么替换
+## 战场美术
 
-1. 用 Aseprite 画好 PNG，按 `client/godot/assets/README.md` 的命名放进对应目录。
-2. **在 Godot 编辑器里打开一次项目**（或跑 `godot --headless --editor --quit --path client/godot`），
-   让 Godot 生成 `.import` —— 只丢 PNG 不导入是读不到的（我就踩过这个坑）。
-3. 尺寸不用严格一致：客户端会按固定绘制尺寸缩放（Nearest 过滤，像素不会被糊）。
+低模由分件网格组成，尺寸以服务端世界坐标为单位。修改模型后，用常用缩放检查兵种轮廓、建筑拾取和放置预览。服务端继续用原来的地图格子计算玩法。
 
-占位图是脚本生成的：`python tools/gen_art.py`，随时可以重跑。
+## 音频
 
-## 音频（下一轮接入）
-
-计划目录 `client/godot/assets/sfx/`，命名：`click/place/hit/explosion/victory/defeat.wav`。
-加载器会沿用 `art.gd` 的"缺文件就用默认"思路，所以没有音频也能跑。
+音效位于 `client/godot/assets/sfx/`，由 `client/godot/scripts/audio.gd` 加载。[音效文件说明](../client/godot/assets/README.md)
 
 ## 常用命令
 
@@ -80,14 +78,14 @@ Cpp_Game_ Work/
 # 单跑客户端
 godot --path client/godot
 
-# C++ 单测（140）
+# C++ 单测
 powershell -ExecutionPolicy Bypass -File build.ps1 test        # Windows（MSYS2 g++，不需要 WSL）
 wsl bash -lc "cd /mnt/d/Code/DSH/*Game* && ./build.sh test"    # WSL / Linux
 
 # 服务端端到端（真实 TCP，不需要 Godot）
 wsl bash -lc "cd /mnt/d/Code/DSH/*Game* && ./build.sh smoke"
 
-# 客户端协议测试（51 + 56 项）
+# 客户端协议、快照与战场投影测试
 bash tools/run_godot_tests.sh
 
 # 平衡/节奏跑分（12 局，出厂节奏 + 门禁；加 --watch 看每局收官状态）

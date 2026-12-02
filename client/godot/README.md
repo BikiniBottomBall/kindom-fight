@@ -1,17 +1,15 @@
-# Godot 2D 客户端（表现层）
+# Godot 客户端（45° 3D 战场与 2D 界面）
 
 > 这个工程只做三件事：**把服务端下发的地图与快照渲染成画面、把玩家的点击打包成指令、播结算界面。**
 > 规则判定 / 随机数 / 状态权威 / 胜负计算——一行都没有（ADR 0002 护栏二）。
 >
 > 判断标准：把这个目录整个删掉，服务端是否仍然完全正确？**是**。
 
-![economy](../../docs/screenshots/economy.png)
-
 ## 在编辑器里为什么看不到画面
 
 `Main.tscn` 只有一个 `Control` + 脚本，**没有任何可见子节点** —— 战场、HUD、开始页、构筑界面
 全部是 `main.gd` 在运行时用代码创建/绘制的，而编辑器**不执行 `_ready()`、也不跑 `_draw()`**。
-所以在 Godot 里打开这个场景，2D 视图看上去就是空的（严格说是"一块透明的全屏 Control"）。
+在 Godot 里运行项目后可查看 3D 战场和界面。
 
 为了让编辑器里不至于两眼一抹黑，场景里放了一个 `EditorPlaceholder`（深色底 + 一行说明），
 运行时 `main.gd` 的第一件事就是把它 `queue_free()` 掉。
@@ -28,12 +26,10 @@ godot --path client/godot
 
 ## 渲染约定
 
-- 世界坐标是 **2400×1600**（和 `src/rts/types.h` 一致），窗口是 1600×900。
-  `board.gd` 用 `draw_set_transform` 统一缩放居中，鼠标坐标用同一个 `_scale/_offset` 反算回去。
-- 地图**不自己生成**：服务端用 `S2C_Map` 发 30×20 的格子 + 本局四个降落点坐标，客户端只负责上色。
-- 四家四种颜色（蓝/红/绿/黄），顶部四格血条 + 姓名。
-- 底部四资源计数：兵（带上限）/ 食 / 铁 / 科；卡面显示多资源价格（"兵10 食8"）。
-- 建筑按类型上色：农场绿、矿井灰、兵营蓝、研究所紫。
+- 服务端用 `S2C_Map` 发送 **240×160** 格地形和四个降落点，世界尺寸为 **4800×3200**。客户端将平面坐标映射到 3D 场景的 X/Z 轴。
+- `battlefield_3d.gd` 使用固定朝向的 45° 正交镜头。右键或中键拖动平移，滚轮围绕光标缩放，「全图」回到全局视图。
+- `board.gd` 将部署、建造、施法和下令的点击转换为平面坐标。查看、修复或拆除建筑时，点击可见模型。
+- 领地、占领圈和放置预览贴地绘制。生命值、占领进度和据点名称保持朝向屏幕，卡牌和工具栏使用 2D 控件。
 
 ## 跑起来
 
@@ -50,23 +46,27 @@ godot --path client/godot
 | 操作 | 说明 |
 |---|---|
 | 点手牌 / 按 `1`–`4` | 选卡 |
-| 点战场 | 落点（单位只能放己方半场，法术任意） |
+| 点战场 | 选择建筑或确认当前指令的落点 |
 | `Esc` | 取消 |
 
 ## 目录
 
 ```
 client/godot/
-├── project.godot          1600×900，canvas_items 拉伸；UI 和世界共用一套坐标
+├── project.godot          1600×900，canvas_items 拉伸
 ├── scenes/Main.tscn       只有一根骨架节点，界面全部由 main.gd 建出来
 ├── scripts/
 │   ├── kf_protocol.gd     帧编解码（纯函数，不碰 socket）
 │   ├── kf_net.gd          StreamPeerTCP 轮询 + 喂字节 + 派发消息
-│   ├── board.gd           战场绘制（_draw）+ 点击换算成世界坐标
+│   ├── board.gd           镜头交互、坐标换算、战术标记与标签
+│   ├── battlefield_3d.gd  正交相机、地形、模型摆放与建筑拾取
+│   ├── battle_models.gd   低模兵种、建筑、基地和据点
 │   └── main.gd            连接 / 构筑 / 对局 / 结算 的状态机
 └── tests/
     ├── golden_frames.txt  协议契约向量（C++ 侧读同一份）
-    └── test_decoder.gd    脱网协议测试，headless 跑
+    ├── test_decoder.gd    脱网协议测试
+    ├── test_snapshot.gd   快照解析测试
+    └── test_board_projection.gd  投影、缩放锚点与建筑拾取测试
 ```
 
 ## 调试参数（`--` 之后的都是自定义参数）
@@ -90,10 +90,10 @@ godot --path client/godot -- "--server=172.27.72.9"               # 连别的地
 3. **golden 向量是唯一契约。** 改帧格式 = 同时改 `src/net/protocol.h`、`kf_protocol.gd`、
    `tests/golden_frames.txt` 三处。
 
-## 协议测试（不需要编辑器、不需要服务端）
+## 客户端测试
 
 ```powershell
-godot --headless --path client/godot --script res://tests/test_decoder.gd
+bash tools/run_godot_tests.sh
 ```
 
-当前 51 项：golden 解码 / 重编码逐字节一致 / 粘包 / 逐字节半包 / 失败态锁定。
+测试覆盖协议编解码、快照解析、镜头投影和建筑拾取。可用 `GODOT_BIN` 指定 Godot 可执行文件。

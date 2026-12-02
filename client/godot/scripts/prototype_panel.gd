@@ -1,6 +1,7 @@
 extends Control
 
 const SnapshotParser = preload("res://scripts/snapshot_parser.gd")
+const UIStyle = preload("res://scripts/ui_style.gd")
 
 signal barracks_requested
 signal tower_requested
@@ -64,7 +65,9 @@ func _ready() -> void:
 		button.pressed.connect(func() -> void: squad_requested.emit(int(button.get_meta("handle", -1))))
 		squad_buttons.append(button)
 	capacity_label = Label.new()
-	capacity_label.position = Vector2(0, 81)
+	capacity_label.position = Vector2(0, -53)
+	capacity_label.size = Vector2(1080, 34)
+	capacity_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	capacity_label.add_theme_font_size_override("font_size", 17)
 	add_child(capacity_label)
 
@@ -74,6 +77,7 @@ func _button(label: String, offset: Vector2, width: float) -> Button:
 	button.text = label
 	button.position = offset
 	button.size = Vector2(width, 34)
+	UIStyle.style_button(button)
 	button.add_theme_font_size_override("font_size", 15)
 	add_child(button)
 	return button

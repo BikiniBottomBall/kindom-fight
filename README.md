@@ -1,14 +1,14 @@
-# kingdom_fight · 4 人实时 RTS + 卡牌构筑（C++ 服务端 / Godot 2D 客户端）
+# kingdom_fight · 4 人实时 RTS + 卡牌构筑（C++ 服务端 / Godot 3D 战场）
 
 > 四家星际联盟抢一颗星球的四个随机降落点：先运营（人力 / 物资 / 能源 / 科技 / 领地），
 > 再用兵营滚出兵、用工程兵开路、用卡牌盖建筑和放法术，把对面家拆了。
 > **服务端权威**：合法性、伤害、胜负全在 C++20 里算；Godot 只负责画和收意图。
 > 确定性模拟（全整数、固定种子），同输入必得同结果。
 
-![battle](docs/screenshots/battle.png)
+战场采用北朝上的 **45° 正交俯视**。领地、据点和瞄准范围贴地显示，手牌、计时和战况标签使用 2D 界面。
 
 C++20 · 20Hz 实时 · 4800×3200 像素地图（240×160 格）· 5 种资源 · 40 张卡（原型模式再加 7 张兵团/战术牌）·
-自定义二进制协议 · 零第三方依赖 · **140 个 C++ 单测 + 107 项客户端断言（51 协议 + 56 快照）**
+自定义二进制协议 · 零第三方依赖 · **149 个 C++ 单测、107 项客户端协议与快照断言、战场投影测试**
 
 ## 跑起来
 
@@ -92,7 +92,7 @@ godot --path client/godot -- --port=9799
 | 操作 | 说明 |
 |---|---|
 | 点手牌 → 点地图 | 放建筑/法术。鼠标悬停会显示地形属性（森林 -30%、水域不可通行…） |
-| 滚轮 / 右键拖动 | 缩放（1.0~4.0）· 平移视角（没有小地图，用「全图」按钮回到全局） |
+| 滚轮 / 右键或中键拖动 | 围绕光标缩放 · 平移视角 · 点「全图」查看整张地图 |
 | 「拆除」 | 打开后点自家建筑/塔就拆（拆塔直接释放上限，基地本身有防守火力） |
 | 「修复」 | 打开后点自家受损建筑/塔，按缺失血量花物资补满 |
 | 底部工具栏 | 资源/基地/建筑/计时都在这里；成长树、拆除、修复、总部支援、缩放都是工具栏按钮 |
@@ -157,24 +157,21 @@ godot --path client/godot -- --port=9799
 
 ```
 src/rts/     模拟内核（types.h 数值 / sim.cpp 规则 / cards.cpp 卡牌 / terrain.cpp 地图 / ai.cpp AI）
-tools/       服务端入口、跑分、占位美术/音效生成、各种探针
-client/godot 表现层（main.gd 总控 / board.gd 战场 / card_view.gd 卡牌 / prototype_panel.gd 原型面板 / audio.gd 音效）
-tests/       140 个 C++ 单测
+tools/       服务端入口、跑分、音效生成、各种探针
+client/godot 表现层（main.gd 总控 / board.gd 镜头输入和标记 / battlefield_3d.gd 战场 / battle_models.gd 低模）
+tests/       149 个 C++ 单测
 docs/        设计文档、ADR、试玩清单
 ```
 
-## 美术与音效（可逐张替换）
+## 美术与音效
 
-- 占位资源是**脚本生成的**：`python tools/gen_art.py`、`python tools/gen_sfx.py`
-- 命名规范、画布尺寸、替换步骤：**[client/godot/assets/README.md](client/godot/assets/README.md)**
-- 关键：替换完 PNG/WAV 后要跑一次
-  `godot --headless --editor --quit --path client/godot` 生成 `.import`，否则运行时读不到
-- 缺图 → 回退色块；缺音效 → 静音。都不会崩
+- 地形、兵团、建筑和据点由 Godot 在运行时生成低模。卡面由 `card_view.gd` 绘制，面板和按钮样式在 `ui_style.gd`。
+- 音效位于 `client/godot/assets/sfx/`，可用 `python tools/gen_sfx.py` 生成。[音效与美术文件说明](client/godot/assets/README.md)
 
 ## 开发与自检
 
 ```powershell
-# C++ 编译 + 140 个单测（两条路，跑的是同一批源码）
+# C++ 编译与单测（Windows 或 WSL）
 powershell -ExecutionPolicy Bypass -File build.ps1 test        # Windows，MSYS2 UCRT64 g++
 wsl bash -lc "cd /mnt/d/Code/DSH/*Game* && ./build.sh test"    # WSL / Linux，真 epoll 那条路径
 
@@ -212,6 +209,6 @@ godot --path client/godot -- --show-result                   # 直接看结算�
 - [项目结构与维护指南](docs/PROJECT_LAYOUT.md)
 - [试玩自检清单](docs/PLAYTEST_CHECKLIST.md)
 - [试玩自检报告（含整局证据）](docs/PLAYTEST_REPORT.md)
-- [美术资源规范](client/godot/assets/README.md)
+- [美术与音效文件](client/godot/assets/README.md)
 - 架构决策：`docs/adr/`（地图、协议、表现层、寻路、节奏、成长树、兵团原型等）
 - 逐轮改动记录：[CHANGELOG.md](CHANGELOG.md)

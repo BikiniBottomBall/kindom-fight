@@ -115,7 +115,7 @@ var growth_button: Button
 var growth_subtitle: Label
 var deck_pile: Control
 const CardViewScript = preload("res://scripts/card_view.gd")
-const Art = preload("res://scripts/art.gd")
+const UIStyle = preload("res://scripts/ui_style.gd")
 const SnapshotParser = preload("res://scripts/snapshot_parser.gd")
 const StructurePanelScript = preload("res://scripts/structure_panel.gd")
 
@@ -129,7 +129,6 @@ const HAND_LEFT := 530.0
 const HAND_SPAN := 3.0 * 136.0 + 132.0
 const GrowthPageScript = preload("res://scripts/growth_page.gd")
 const PrototypePanelScript = preload("res://scripts/prototype_panel.gd")
-const ArtScript = preload("res://scripts/art.gd")
 const AudioScript = preload("res://scripts/audio.gd")
 var hand_signature := ""
 var selected_slot := -1
@@ -181,7 +180,7 @@ var result_bases: Label
 var rematch_button: Button
 var change_deck_button: Button
 var resource_labels: Array = []
-var resource_icons: Array = []
+var zoom_buttons: Array[Button] = []
 var prototype_mode := false
 var region_mode := false
 var region_eliminated := false
@@ -205,7 +204,6 @@ var hq_targeting := false
 var weather_label: Label
 var camera_hint_label: Label
 var event_label: Label
-var zoom_buttons: Array = []
 var menu_panel: Control
 var pause_panel: Control
 var hover_label: Label
@@ -653,7 +651,7 @@ func _build_board() -> void:
 
 func _build_hud() -> void:
 	# ---- 底部工具栏：资源 / 基地 / 建筑 / 计时 / 功能按钮 都在这里 ----
-	var bar := _pixel_panel(self, "Toolbar", Vector2(0, TOOLBAR_TOP),
+	var bar := _panel(self, "Toolbar", Vector2(0, TOOLBAR_TOP),
 		Vector2(1600, 900 - TOOLBAR_TOP))
 	hud_nodes.append(bar)
 
@@ -666,18 +664,9 @@ func _build_hud() -> void:
 	hud_nodes.append(line)
 
 	# 资源：人 / 物 / 能 / 科 / 领（人力显示 上限）
-	var res_icons := ["man", "mat", "energy", "tech", "land"]
-	for i in 5:
-		var icon := TextureRect.new()
-		icon.texture = Art.load_ui("icon_" + str(res_icons[i]))
-		icon.position = Vector2(18 + i * 148, 790)
-		icon.size = Vector2(16, 16)
-		icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		add_child(icon)
-		resource_icons.append(icon)
-		hud_nodes.append(icon)
+	for i in RES_NAMES.size():
 		var label := _make_label("", 21, RES_COLORS[i])
-		label.position = Vector2(38 + i * 148, 786)
+		label.position = Vector2(20 + i * 148, 786)
 		label.size = Vector2(144, 28)
 		add_child(label)
 		resource_labels.append(label)
@@ -708,9 +697,11 @@ func _build_hud() -> void:
 	hud_nodes.append(hover_label)
 
 	timer_label = _make_label("", 28, Color(0.95, 0.95, 1.0))
-	timer_label.position = Vector2(980, 790)
+	timer_label.position = Vector2(1410, 20)
 	timer_label.size = Vector2(150, 40)
 	timer_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	timer_label.add_theme_color_override("font_outline_color", Color("#111820"))
+	timer_label.add_theme_constant_override("outline_size", 7)
 	add_child(timer_label)
 	hud_nodes.append(timer_label)
 
@@ -724,51 +715,43 @@ func _build_hud() -> void:
 
 	# ---- 右侧按钮：成长树 / 拆除 / 修复 / 总部支援 + 缩放 ----
 	growth_button = Button.new()
-	growth_button.text = " 成长树"
-	growth_button.icon = Art.load_ui("icon_tree")
-	growth_button.add_theme_constant_override("icon_max_width", 18)
+	growth_button.text = "成长树"
 	growth_button.position = Vector2(1152, 786)
 	growth_button.size = Vector2(96, 34)
 	growth_button.toggle_mode = true
-	_style_card_button(growth_button)
+	UIStyle.style_button(growth_button)
 	growth_button.add_theme_font_size_override("font_size", 16)
 	growth_button.toggled.connect(_on_growth_toggled)
 	add_child(growth_button)
 	hud_nodes.append(growth_button)
 
 	demolish_button = Button.new()
-	demolish_button.text = " 拆除"
-	demolish_button.icon = Art.load_ui("icon_build")
-	demolish_button.add_theme_constant_override("icon_max_width", 18)
+	demolish_button.text = "拆除"
 	demolish_button.position = Vector2(1256, 786)
 	demolish_button.size = Vector2(76, 34)
 	demolish_button.toggle_mode = true
-	_style_card_button(demolish_button)
+	UIStyle.style_button(demolish_button)
 	demolish_button.add_theme_font_size_override("font_size", 16)
 	demolish_button.toggled.connect(_on_demolish_toggled)
 	add_child(demolish_button)
 	hud_nodes.append(demolish_button)
 
 	repair_button = Button.new()
-	repair_button.text = " 修复"
-	repair_button.icon = Art.load_ui("icon_energy")
-	repair_button.add_theme_constant_override("icon_max_width", 18)
+	repair_button.text = "修复"
 	repair_button.position = Vector2(1340, 786)
 	repair_button.size = Vector2(76, 34)
 	repair_button.toggle_mode = true
-	_style_card_button(repair_button)
+	UIStyle.style_button(repair_button)
 	repair_button.add_theme_font_size_override("font_size", 16)
 	repair_button.toggled.connect(_on_repair_toggled)
 	add_child(repair_button)
 	hud_nodes.append(repair_button)
 
 	hq_button = Button.new()
-	hq_button.text = " 总部支援"
-	hq_button.icon = Art.load_ui("icon_flag")
-	hq_button.add_theme_constant_override("icon_max_width", 18)
+	hq_button.text = "总部支援"
 	hq_button.position = Vector2(1424, 786)
 	hq_button.size = Vector2(156, 34)
-	_style_card_button(hq_button)
+	UIStyle.style_button(hq_button)
 	hq_button.add_theme_font_size_override("font_size", 16)
 	hq_button.disabled = true
 	hq_button.pressed.connect(_on_hq_pressed)
@@ -776,13 +759,11 @@ func _build_hud() -> void:
 	hud_nodes.append(hq_button)
 
 	tower_button = Button.new()
-	tower_button.text = " 造塔"
-	tower_button.icon = Art.load_ui("icon_build")
-	tower_button.add_theme_constant_override("icon_max_width", 18)
+	tower_button.text = "造塔"
 	tower_button.position = Vector2(440, 836)
 	tower_button.size = Vector2(104, 34)
 	tower_button.toggle_mode = true
-	_style_card_button(tower_button)
+	UIStyle.style_button(tower_button)
 	tower_button.add_theme_font_size_override("font_size", 16)
 	tower_button.toggled.connect(_on_tower_button_toggled)
 	add_child(tower_button)
@@ -793,7 +774,7 @@ func _build_hud() -> void:
 	territory_button.position = Vector2(1424, 830)
 	territory_button.size = Vector2(156, 34)
 	territory_button.toggle_mode = true
-	_style_card_button(territory_button)
+	UIStyle.style_button(territory_button)
 	territory_button.add_theme_font_size_override("font_size", 16)
 	territory_button.toggled.connect(_on_territory_toggled)
 	add_child(territory_button)
@@ -804,11 +785,12 @@ func _build_hud() -> void:
 		button.text = ["＋", "－", "全图"][i]
 		button.position = Vector2(1152 + i * 72, 830)
 		button.size = Vector2(64, 34)
-		_style_card_button(button)
+		UIStyle.style_button(button)
 		button.add_theme_font_size_override("font_size", 16)
 		button.pressed.connect(_on_zoom_pressed.bind(i))
 		add_child(button)
 		hud_nodes.append(button)
+		zoom_buttons.append(button)
 
 	# ---- 手牌：居中，鼠标不在附近时只露出上半部分 ----
 	hand_panel = Control.new()
@@ -887,11 +869,15 @@ func _set_hud_visible(value: bool) -> void:
 		if is_instance_valid(node):
 			node.visible = value
 	prototype_panel.visible = value and prototype_mode
+	demolish_button.position = Vector2(1120, 732) if prototype_mode else Vector2(1256, 786)
+	territory_button.position.y = 732.0 if prototype_mode else 830.0
+	for i in zoom_buttons.size():
+		zoom_buttons[i].position = Vector2(1200 + i * 72, 732) if prototype_mode else Vector2(1152 + i * 72, 830)
 	if not value:
 		_clear_prototype_squad_selection()
 		_set_prototype_support_kind(-1)
 	if value and prototype_mode:
-		for node in resource_icons + resource_labels + [
+		for node in resource_labels + [
 			base_label, building_label, weather_label, status_label, hand_panel, deck_pile,
 			growth_button, repair_button, hq_button, tower_button,
 		]:
@@ -906,58 +892,17 @@ func _set_hud_visible(value: bool) -> void:
 			hand_panel.position.y = TOOLBAR_TOP - HAND_PEEK
 			hand_panel.size.y = HAND_PEEK
 
-# 像素风 9-slice 样式：贴图是 16×16 的按钮 / 24×24 的面板，四边各留 4 / 8 像素
-func _pixel_box(name: String, margin: int, pad: int = 8) -> StyleBox:
-	var texture: Texture2D = Art.load_ui(name)
-	if texture == null:
-		var flat := StyleBoxFlat.new()
-		flat.bg_color = Color(0.13, 0.18, 0.29)
-		flat.border_color = Color(0.28, 0.42, 0.66)
-		flat.set_border_width_all(2)
-		return flat
-	var box := StyleBoxTexture.new()
-	box.texture = texture
-	box.texture_margin_left = margin
-	box.texture_margin_right = margin
-	box.texture_margin_top = margin
-	box.texture_margin_bottom = margin
-	box.content_margin_left = pad
-	box.content_margin_right = pad
-	box.content_margin_top = 4
-	box.content_margin_bottom = 4
-	return box
 
+func _panel(parent: Node, name: String, position: Vector2, size: Vector2) -> Panel:
+	var panel := Panel.new()
+	panel.name = name
+	panel.position = position
+	panel.size = size
+	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	panel.add_theme_stylebox_override("panel", UIStyle.panel())
+	parent.add_child(panel)
+	return panel
 
-func _style_card_button(button: Button, gold := false) -> void:
-	var prefix := "button_gold" if gold else "button"
-	button.add_theme_stylebox_override("normal", _pixel_box(prefix, 4))
-	button.add_theme_stylebox_override("hover", _pixel_box(prefix + "_hover", 4))
-	button.add_theme_stylebox_override("pressed", _pixel_box("button_pressed", 4))
-	button.add_theme_stylebox_override("disabled", _pixel_box("button_disabled", 4))
-	button.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
-	button.add_theme_color_override("font_color", Color(0.9, 0.94, 1.0))
-	button.add_theme_color_override("font_pressed_color", Color(1, 1, 1))
-	button.add_theme_color_override("font_disabled_color", Color(0.45, 0.5, 0.6))
-	button.add_theme_color_override("font_hover_color", Color(1, 1, 1))
-
-
-# 像素面板：给工具栏 / 构筑页 / 结果页做底
-func _pixel_panel(parent: Node, name: String, position: Vector2, size: Vector2,
-		dark := true) -> NinePatchRect:
-	var rect := NinePatchRect.new()
-	rect.name = name
-	var texture: Texture2D = Art.load_ui("panel_dark" if dark else "panel")
-	if texture != null:
-		rect.texture = texture
-		rect.patch_margin_left = 8
-		rect.patch_margin_right = 8
-		rect.patch_margin_top = 8
-		rect.patch_margin_bottom = 8
-	rect.position = position
-	rect.size = size
-	rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	parent.add_child(rect)
-	return rect
 
 func _build_deck_panel() -> void:
 	deck_panel = Control.new()
@@ -972,8 +917,8 @@ func _build_deck_panel() -> void:
 	background.size = Vector2(1600, 900)
 	background.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	deck_panel.add_child(background)
-	_pixel_panel(deck_panel, "DeckFrame", Vector2(56, 16), Vector2(760, 760))
-	_pixel_panel(deck_panel, "DeckInfo", Vector2(856, 300), Vector2(680, 220))
+	_panel(deck_panel, "DeckFrame", Vector2(56, 16), Vector2(760, 760))
+	_panel(deck_panel, "DeckInfo", Vector2(856, 300), Vector2(680, 220))
 
 	var title := _make_label("构筑你的卡组", 44, Color(1.0, 0.85, 0.45))
 	title.position = Vector2(80, 30)
@@ -1007,7 +952,7 @@ func _build_deck_panel() -> void:
 	change_faction.text = "换阵营"
 	change_faction.position = Vector2(880, 442)
 	change_faction.size = Vector2(180, 44)
-	_style_card_button(change_faction)
+	UIStyle.style_button(change_faction)
 	change_faction.add_theme_font_size_override("font_size", 18)
 	change_faction.pressed.connect(_on_change_faction_pressed)
 	deck_panel.add_child(change_faction)
@@ -1028,7 +973,7 @@ func _build_deck_panel() -> void:
 		unit_button.position = Vector2(150 + i * 96, 0)
 		unit_button.size = Vector2(88, 40)
 		unit_button.toggle_mode = true
-		_style_card_button(unit_button)
+		UIStyle.style_button(unit_button)
 		unit_button.add_theme_font_size_override("font_size", 15)
 		unit_button.pressed.connect(_on_unit_choice.bind(i))
 		unit_row.add_child(unit_button)
@@ -1050,7 +995,7 @@ func _build_deck_panel() -> void:
 	clear_button.text = "清空"
 	clear_button.position = Vector2(600, 750)
 	clear_button.size = Vector2(120, 64)
-	_style_card_button(clear_button)
+	UIStyle.style_button(clear_button)
 	clear_button.add_theme_font_size_override("font_size", 20)
 	clear_button.pressed.connect(_on_clear_deck)
 	deck_panel.add_child(clear_button)
@@ -1059,7 +1004,7 @@ func _build_deck_panel() -> void:
 	starter_button.text = "一键选推荐"
 	starter_button.position = Vector2(332, 750)
 	starter_button.size = Vector2(220, 64)
-	_style_card_button(starter_button)
+	UIStyle.style_button(starter_button)
 	starter_button.add_theme_font_size_override("font_size", 20)
 	starter_button.pressed.connect(_on_apply_starter)
 	deck_panel.add_child(starter_button)
@@ -1068,7 +1013,7 @@ func _build_deck_panel() -> void:
 	deck_confirm.text = "开始对局"
 	deck_confirm.position = Vector2(1240, 750)
 	deck_confirm.size = Vector2(280, 64)
-	_style_card_button(deck_confirm, true)
+	UIStyle.style_button(deck_confirm, true)
 	deck_confirm.add_theme_font_size_override("font_size", 26)
 	deck_confirm.disabled = true
 	deck_confirm.pressed.connect(_on_confirm_deck)
@@ -1090,7 +1035,7 @@ func _build_result_panel() -> void:
 	background.size = Vector2(1600, 900)
 	background.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	result_panel.add_child(background)
-	_pixel_panel(result_panel, "ResultFrame", Vector2(420, 210), Vector2(760, 470))
+	_panel(result_panel, "ResultFrame", Vector2(420, 210), Vector2(760, 470))
 
 	result_label = _make_label("", 72, Color(1.0, 0.85, 0.45))
 	result_label.position = Vector2(0, 250)
@@ -1114,7 +1059,7 @@ func _build_result_panel() -> void:
 	rematch_button.text = "再来一局"
 	rematch_button.position = Vector2(560, 560)
 	rematch_button.size = Vector2(220, 64)
-	_style_card_button(rematch_button, true)
+	UIStyle.style_button(rematch_button, true)
 	rematch_button.add_theme_font_size_override("font_size", 24)
 	rematch_button.pressed.connect(_on_direct_rematch)
 	result_panel.add_child(rematch_button)
@@ -1123,7 +1068,7 @@ func _build_result_panel() -> void:
 	change_deck_button.text = "重新构筑"
 	change_deck_button.position = Vector2(820, 560)
 	change_deck_button.size = Vector2(220, 64)
-	_style_card_button(change_deck_button)
+	UIStyle.style_button(change_deck_button)
 	change_deck_button.add_theme_font_size_override("font_size", 24)
 	change_deck_button.pressed.connect(_on_rematch)
 	result_panel.add_child(change_deck_button)
@@ -1244,7 +1189,7 @@ func _build_menu() -> void:
 	start.text = "开始游戏"
 	start.position = Vector2(124, 250)
 	start.size = Vector2(320, 76)
-	_style_card_button(start)
+	UIStyle.style_button(start)
 	start.add_theme_font_size_override("font_size", 30)
 	start.pressed.connect(_on_menu_start)
 	menu_panel.add_child(start)
@@ -1253,7 +1198,7 @@ func _build_menu() -> void:
 	quit.text = "退出"
 	quit.position = Vector2(124, 346)
 	quit.size = Vector2(320, 60)
-	_style_card_button(quit)
+	UIStyle.style_button(quit)
 	quit.add_theme_font_size_override("font_size", 22)
 	quit.pressed.connect(_on_menu_quit)
 	menu_panel.add_child(quit)
@@ -1298,7 +1243,7 @@ func _build_pause_panel() -> void:
 	resume.text = "继续游戏"
 	resume.position = Vector2(640, 380)
 	resume.size = Vector2(320, 64)
-	_style_card_button(resume)
+	UIStyle.style_button(resume)
 	resume.add_theme_font_size_override("font_size", 24)
 	resume.pressed.connect(_on_pause_resume)
 	pause_panel.add_child(resume)
@@ -1307,7 +1252,7 @@ func _build_pause_panel() -> void:
 	to_menu.text = "返回主菜单"
 	to_menu.position = Vector2(640, 460)
 	to_menu.size = Vector2(320, 64)
-	_style_card_button(to_menu)
+	UIStyle.style_button(to_menu)
 	to_menu.add_theme_font_size_override("font_size", 24)
 	to_menu.pressed.connect(_on_pause_menu)
 	pause_panel.add_child(to_menu)
@@ -1316,7 +1261,7 @@ func _build_pause_panel() -> void:
 	quit.text = "退出游戏"
 	quit.position = Vector2(640, 540)
 	quit.size = Vector2(320, 64)
-	_style_card_button(quit)
+	UIStyle.style_button(quit)
 	quit.add_theme_font_size_override("font_size", 24)
 	quit.pressed.connect(_on_menu_quit)
 	pause_panel.add_child(quit)
@@ -1456,7 +1401,7 @@ func _build_menu_factions() -> void:
 		button.position = Vector2(124, 420 + i * 62)
 		button.size = Vector2(370, 54)
 		button.toggle_mode = true
-		_style_card_button(button)
+		UIStyle.style_button(button)
 		button.add_theme_font_size_override("font_size", 17)
 		button.pressed.connect(_on_menu_faction.bind(i))
 		menu_panel.add_child(button)
@@ -1930,7 +1875,7 @@ func _build_deck_grid() -> void:
 		_on_deck_card_pressed(demo_ids[1])
 		_on_deck_card_pressed(demo_ids[2])
 		_on_deck_card_pressed(demo_ids[3])
-	if auto_deck and card_buttons.size() >= deck_required:
+	if auto_deck and card_buttons.size() * 2 >= deck_required:
 		await get_tree().create_timer(0.4).timeout
 		_on_apply_starter()
 		await get_tree().create_timer(0.2).timeout
@@ -2718,7 +2663,8 @@ func _refresh_hand_selection() -> void:
 			hint_label.text = ""
 
 
-func _on_play_requested(world_pos: Vector2) -> void:
+func _on_play_requested(picked_point: Vector2) -> void:
+	var world_pos := picked_point.round()
 	if not match_active or region_eliminated or pause_panel.visible or pause_reply_timeout > 0.0:
 		return
 	if prototype_support_kind >= 0:
@@ -2745,7 +2691,7 @@ func _on_play_requested(world_pos: Vector2) -> void:
 		return
 	# 修复模式：花钱把自家受损建筑/塔补满
 	if repair_mode:
-		var target: Dictionary = board.pick_structure(world_pos)
+		var target: Dictionary = board.pick_structure(picked_point)
 		if target.is_empty():
 			_show_toast("这里没有你的建筑/塔")
 			return
@@ -2759,7 +2705,7 @@ func _on_play_requested(world_pos: Vector2) -> void:
 
 	# 拆除模式：点自家建筑/塔就拆掉
 	if demolish_mode:
-		var target: Dictionary = board.pick_structure(world_pos)
+		var target: Dictionary = board.pick_structure(picked_point)
 		if target.is_empty():
 			_show_toast("这里没有你的建筑")
 			return
@@ -2802,7 +2748,7 @@ func _on_play_requested(world_pos: Vector2) -> void:
 		return
 	# 没选牌、也没在任何模式里：点建筑/塔 = 打开详情面板
 	if selected_slot < 0:
-		var picked: Dictionary = board.pick_structure(world_pos)
+		var picked: Dictionary = board.pick_structure(picked_point)
 		if not picked.is_empty():
 			_open_structure(picked)
 		return
@@ -2863,6 +2809,8 @@ func _update_hand_peek() -> void:
 	tween.tween_property(hand_panel, "size:y", CARD_HEIGHT if want else HAND_PEEK, 0.14)
 
 func _process(delta: float) -> void:
+	if board != null:
+		board.point_targeting = rally_mode or hq_targeting
 	if pause_reply_timeout > 0.0:
 		pause_reply_timeout = maxf(0.0, pause_reply_timeout - delta)
 		if pause_reply_timeout == 0.0:

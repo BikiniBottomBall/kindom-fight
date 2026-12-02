@@ -6,7 +6,7 @@
 # - 只有科技点，没有等级（节点是一次性解锁）。
 extends Control
 
-const Art = preload("res://scripts/art.gd")
+const UIStyle = preload("res://scripts/ui_style.gd")
 
 signal upgrade_requested(node: int)
 signal closed
@@ -54,7 +54,7 @@ func _init() -> void:
 	backdrop.position = Vector2.ZERO
 	backdrop.size = Vector2(1600, 900)
 	add_child(backdrop)
-	_panel_box = _make_panel_box()
+	_panel_box = UIStyle.panel()
 
 	var title := _label("成长树", 44, Color(1.0, 0.85, 0.45))
 	title.position = Vector2(90, 56)
@@ -90,7 +90,7 @@ func _init() -> void:
 		card.size = Vector2(slot_width - 8.0, ROW_HEIGHT)
 		card.alignment = HORIZONTAL_ALIGNMENT_LEFT
 		card.add_theme_font_size_override("font_size", 13 if siblings.size() > 1 else 15)
-		_style_button(card)
+		UIStyle.style_button(card)
 		var node_index := i
 		card.pressed.connect(func() -> void: upgrade_requested.emit(node_index))
 		add_child(card)
@@ -101,24 +101,9 @@ func _init() -> void:
 	back.position = Vector2(90, 800)
 	back.size = Vector2(240, 56)
 	back.add_theme_font_size_override("font_size", 22)
-	_style_button(back)
+	UIStyle.style_button(back)
 	back.pressed.connect(func() -> void: closed.emit())
 	add_child(back)
-
-
-func _make_panel_box() -> StyleBox:
-	var texture: Texture2D = Art.load_ui("panel_dark")
-	if texture == null:
-		var flat := StyleBoxFlat.new()
-		flat.bg_color = Color(0.06, 0.08, 0.12, 0.85)
-		return flat
-	var box := StyleBoxTexture.new()
-	box.texture = texture
-	box.texture_margin_left = 8
-	box.texture_margin_right = 8
-	box.texture_margin_top = 8
-	box.texture_margin_bottom = 8
-	return box
 
 
 func _draw() -> void:
@@ -152,36 +137,6 @@ func _node_center(node: int) -> Vector2:
 		var card: Button = _buttons[node]
 		return card.position + card.size * 0.5
 	return Vector2.ZERO
-
-
-static func _pixel_box(name: String) -> StyleBox:
-	var texture: Texture2D = Art.load_ui(name)
-	if texture == null:
-		var flat := StyleBoxFlat.new()
-		flat.bg_color = Color("#1b2436")
-		flat.border_color = Color(0.35, 0.45, 0.7, 0.75)
-		flat.set_border_width_all(1)
-		return flat
-	var box := StyleBoxTexture.new()
-	box.texture = texture
-	box.texture_margin_left = 4
-	box.texture_margin_right = 4
-	box.texture_margin_top = 4
-	box.texture_margin_bottom = 4
-	box.content_margin_left = 10
-	box.content_margin_right = 10
-	box.content_margin_top = 6
-	box.content_margin_bottom = 6
-	return box
-
-
-static func _style_button(button: Button) -> void:
-	button.add_theme_stylebox_override("normal", _pixel_box("button"))
-	button.add_theme_stylebox_override("hover", _pixel_box("button_hover"))
-	button.add_theme_stylebox_override("pressed", _pixel_box("button_pressed"))
-	button.add_theme_stylebox_override("disabled", _pixel_box("button_disabled"))
-	button.add_theme_color_override("font_color", Color(0.88, 0.93, 1.0))
-	button.add_theme_color_override("font_disabled_color", Color(0.42, 0.46, 0.56))
 
 
 func _label(text: String, font_size: int, color: Color) -> Label:

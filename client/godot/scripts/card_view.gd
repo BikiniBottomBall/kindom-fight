@@ -1,16 +1,14 @@
-# 一张竖版手牌。
-#
-# 卡面图（assets/cards/face_<id>.png）负责边框/类型条/插画，文字（名字、费用）由这里画，
-# 这样换语言或调数值都不用重出美术。没有卡面图时回退到纯色卡牌，缺图不会崩。
+# 牌面用节点信息和图形绘制，手牌收起时仍露出名称。
 extends Control
 
 signal pressed(slot: int)
 signal right_clicked(slot: int)
 
-const Art = preload("res://scripts/art.gd")
+const UIStyle = preload("res://scripts/ui_style.gd")
 
 const CARD_SIZE := Vector2(132, 184)
 const KIND_COLORS := [Color("#f0b45a"), Color("#63a8ff"), Color("#8be08b")]
+const KIND_NAMES := ["部队", "战术", "建筑"]
 const COST_COLORS := [Color("#7fd8ff"), Color("#f0b45a"), Color("#8be0c0"), Color("#c792ea")]
 const COST_NAMES := ["人", "物", "能", "科"]
 
@@ -22,7 +20,6 @@ var lift_amount := 12.0   # 选中时向上抬多少（构筑界面里设成 0�
 var base_position := Vector2.ZERO  # 布局给的原始位置；选中抬手不能把它冲掉
 # 动画全部交给 main.gd 的"飞行残影"系统：CardView 只负责画一张静止的牌。
 
-var _face: Texture2D = null
 var _shadow := StyleBoxFlat.new()
 var copies := 0   # 构筑界面里"这张带了几张"（手牌不设置，所以不显示角标）
 
@@ -45,9 +42,6 @@ func _ready() -> void:
 
 func set_card(value: Dictionary) -> void:
 	card = value
-	_face = null
-	if card.has("id"):
-		_face = Art.load_card_face(int(card["id"]))
 	queue_redraw()
 
 
@@ -78,51 +72,23 @@ func set_copies(value: int) -> void:
 
 func _draw() -> void:
 	var rect := Rect2(Vector2.ZERO, size)
-	var kind := int(card.get("kind", 2))
-	var tint: Color = KIND_COLORS[kind] if kind < KIND_COLORS.size() else KIND_COLORS[2]
-
-	# 投影，让牌"浮"在战场上
+	var kind := clampi(int(card.get("kind", 2)), 0, KIND_COLORS.size() - 1)
+	var tint: Color = KIND_COLORS[kind]
 	draw_style_box(_shadow, Rect2(rect.position + Vector2(3, 5), rect.size))
-
-	if _face != null:
-		draw_texture_rect(_face, rect, false)
-		# 像素硬边：两像素外框 + 切角，和 UI 组件统一
-		draw_rect(rect, Color(0.04, 0.06, 0.1), false, 2.0)
-		draw_rect(Rect2(rect.position + Vector2(2, 2), rect.size - Vector2(4, 4)),
-			Color(0, 0, 0, 0.35), false, 1.0)
-	else:
-		var body := StyleBoxFlat.new()
-		body.bg_color = Color("#1b2334") if not selected else Color("#243252")
-		body.border_color = tint
-		body.set_border_width_all(2)
-		body.set_corner_radius_all(10)
-		draw_style_box(body, rect)
+	var border := tint.lightened(0.4) if selected or hovered else tint.darkened(0.24)
+	var fill := Color("#263950") if selected else Color("#192635")
+	draw_style_box(UIStyle.surface(fill, border, 2 if selected or hovered else 1, 7), rect)
 
 	if card.is_empty():
 		return
 
-	# 选中：外圈发光
-	if selected:
-		var glow := StyleBoxFlat.new()
-		glow.bg_color = Color(0, 0, 0, 0)
-		glow.border_color = tint.lightened(0.4)
-		glow.set_border_width_all(3)
-		glow.set_corner_radius_all(11)
-		draw_style_box(glow, rect)
-	elif hovered:
-		var hover := StyleBoxFlat.new()
-		hover.bg_color = Color(0, 0, 0, 0)
-		hover.border_color = Color(0.7, 0.8, 1.0, 0.7)
-		hover.set_border_width_all(2)
-		hover.set_corner_radius_all(11)
-		draw_style_box(hover, rect)
-
-	var font := ThemeDB.fallback_font
-	# 名字：底部文字区第一行，居中
+	var font := get_theme_default_font()
+	draw_rect(Rect2(10, 10, 3, 40), tint)
+	draw_string(font, Vector2(19, 24), KIND_NAMES[kind], HORIZONTAL_ALIGNMENT_LEFT, -1, 13, tint)
 	var name_text := str(card.get("name", "?"))
-	var name_width := font.get_string_size(name_text, HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x
-	draw_string(font, Vector2((size.x - name_width) * 0.5, size.y - 44), name_text,
-		HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Color(0.95, 0.97, 1.0))
+	draw_string(font, Vector2(19, 47), name_text, HORIZONTAL_ALIGNMENT_LEFT, 106, 16, Color("#f1f6fa"))
+	draw_line(Vector2(10, 58), Vector2(size.x - 10, 58), Color(tint, 0.45))
+	_draw_symbol(kind, Vector2(size.x * 0.5, 103), tint)
 
 	# 构筑界面：这张带了几张（x1 白、x2 金，选了就看得见）
 	if copies > 0:
@@ -133,7 +99,7 @@ func _draw() -> void:
 		badge.set_border_width_all(2 if full else 1)
 		badge.set_corner_radius_all(9)
 		draw_style_box(badge, Rect2(size.x - 42, 6, 36, 22))
-		draw_string(ThemeDB.fallback_font, Vector2(size.x - 36, 22), "x%d" % copies,
+		draw_string(font, Vector2(size.x - 36, 22), "x%d" % copies,
 			HORIZONTAL_ALIGNMENT_LEFT, -1, 14,
 			Color(1.0, 0.85, 0.35) if full else Color(0.9, 0.96, 1.0))
 
@@ -162,3 +128,20 @@ func _draw() -> void:
 		draw_string(font, Vector2(x + 12, y), text, HORIZONTAL_ALIGNMENT_LEFT, -1, 13,
 			Color(0.86, 0.92, 1.0))
 		x += float(widths[i])
+
+
+func _draw_symbol(kind: int, center: Vector2, tint: Color) -> void:
+	draw_arc(center, 31, 0, TAU, 48, Color(tint, 0.26), 1.5, true)
+	match kind:
+		0:
+			for side in [-1, 0, 1]:
+				var peak := center + Vector2(side * 11, -10 + abs(side) * 8)
+				draw_colored_polygon(PackedVector2Array([peak, peak + Vector2(5, 19),
+					peak + Vector2(0, 15), peak + Vector2(-5, 19)]), tint)
+		1:
+			draw_arc(center, 18, 0, TAU, 36, tint, 2.0, true)
+			draw_line(center - Vector2(24, 0), center + Vector2(24, 0), tint, 2.0)
+			draw_line(center - Vector2(0, 24), center + Vector2(0, 24), tint, 2.0)
+		2:
+			draw_rect(Rect2(center - Vector2(17, 13), Vector2(34, 27)), tint, false, 2.0)
+			draw_rect(Rect2(center - Vector2(5, 2), Vector2(10, 16)), tint)

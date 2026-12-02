@@ -40,7 +40,7 @@ echo "[godot] $GODOT"
 "$GODOT" --version 2>/dev/null | tail -n 1
 
 status=0
-for suite in tests/test_decoder.gd tests/test_snapshot.gd tests/test_art.gd; do
+for suite in tests/test_decoder.gd tests/test_snapshot.gd tests/test_board_projection.gd; do
     echo "--- $suite ---"
     if ! "$GODOT" --headless --path client/godot --script "res://$suite"; then
         echo "[fail] $suite 退出码非 0"
@@ -52,4 +52,4 @@ if [ "$status" -ne 0 ]; then
     echo '[godot] 客户端测试有失败'
     exit 1
 fi
-echo '[godot] 客户端协议测试全部通过'
+echo '[godot] 客户端测试全部通过'
