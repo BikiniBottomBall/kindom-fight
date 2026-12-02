@@ -318,25 +318,44 @@ func _draw_order(canvas: Node2D, from: Vector2, to: Vector2, tone: Color) -> voi
 func _draw_labels() -> void:
 	if font == null:
 		return
+	var region := bool(snapshot.get("region_battle", false))
 	var base_hp: Array = snapshot.get("bases", [])
 	for owner in mini(bases.size(), base_hp.size()):
 		var hp := int(base_hp[owner])
-		if hp > 0 and not snapshot.get("region_battle", false):
-			var point: Vector2 = bases[owner]
-			var screen := _label_point(point, 82)
-			var maximum := int(base_max_hp[owner]) if owner < base_max_hp.size() else hp
-			_bar(screen, 70, hp, maximum, Models.faction(owner))
+		var maximum := int(base_max_hp[owner]) if owner < base_max_hp.size() else hp
+		var alive := hp > 0
+		var point: Vector2 = _region_base_point(owner) if region else bases[owner]
+		if not region and not alive:
+			continue
+		var screen := _label_point(point, 82)
+		var tone := Models.faction(owner)
+		if region:
+			var caption := "基地核心 · 已摧毁" if not alive else "基地核心 · 存活 %d/%d" % [hp, maximum]
+			_bar(screen, 82, hp, maximum, tone if alive else Color("#6b7682"))
+			_label(screen + Vector2(0, -7), caption, tone.lightened(0.18) if alive else Color("#ff8a80"), 14)
+		else:
+			_bar(screen, 70, hp, maximum, tone)
 			_label(screen + Vector2(0, -6), "%d" % hp, Color("#eef5fa"), 14)
 	for site in snapshot.get("nodes", []):
 		var kind := int(site.kind)
 		if kind < 2:
+			continue
+		if region and kind == SnapshotParser.HOME_OUTPOST_KIND:
 			continue
 		var point := Vector2(site.x, site.y)
 		var screen := _label_point(point, 68 if kind == 6 else 52)
 		var tone := Models.faction(int(site.owner))
 		var caption := str(["", "", "高资源片区", "城市据点", "中立据点", "地区关键据点", "个人据点"][clampi(kind, 0, 6)])
 		var owner := int(site.owner)
-		if kind == 5:
+		if region and kind == 5:
+			caption = "中央据点 · 行动点上限 +1"
+			if owner >= 0 and owner < 4:
+				caption += " · " + ["蓝方", "红方", "绿方", "金方"][owner]
+			elif int(site.get("core_hp", 0)) > 0:
+				caption += " · 地方守军"
+			else:
+				caption += " · 中立"
+		elif kind == 5:
 			caption += " · " + (["蓝方", "红方", "绿方", "金方"][owner] if owner >= 0 and owner < 4 else "地方守军")
 		var progress := int(site.progress)
 		if progress > 0:
@@ -365,6 +384,14 @@ func _draw_labels() -> void:
 			continue
 		var screen := _label_point(_unit_positions.get(id, Vector2(unit.x, unit.y)), 46 if squads.has(id) else 33)
 		_bar(screen, 39 if squads.has(id) else 24, int(unit.hp), int(unit.max), Models.faction(int(unit.owner)))
+
+
+# 地区战的基地标记跟着个人据点节点走；淘汰后节点 owner=-1，回退到地图基地坐标。
+func _region_base_point(owner: int) -> Vector2:
+	for site in snapshot.get("nodes", []):
+		if int(site.kind) == SnapshotParser.HOME_OUTPOST_KIND and int(site.owner) == owner:
+			return Vector2(site.x, site.y)
+	return bases[owner] if owner < bases.size() else Vector2(FIELD_W, FIELD_H) * 0.5
 
 
 func _label_point(point: Vector2, height: float) -> Vector2:

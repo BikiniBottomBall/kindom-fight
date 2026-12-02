@@ -226,6 +226,10 @@ public:
     [[nodiscard]] bool eliminated(int p) const { return player(p).eliminated; }
     [[nodiscard]] int alive_count() const;
     [[nodiscard]] int match_ticks() const;
+    // 地区战：正常阶段结束后进入加时（tick >= match_ticks()）。
+    // match_ticks() 仍然只是正常阶段时长，也是 MatchStart 里的 total_seconds。
+    [[nodiscard]] bool in_overtime() const;
+    // 地区战 snapshot 的 remaining：正常阶段发正常剩余，加时发加时剩余。
     [[nodiscard]] int remaining_ticks() const;
     [[nodiscard]] int hq_unlock_tick() const;
 
@@ -312,6 +316,8 @@ private:
     void spawn_building(int p, const CardDef& def, int x, int y);
     void push_effect(int p, const CardDef& def, int x, int y);
     void move_unit(int p, Unit& unit, int target_x, int target_y, int speed);
+    // 地区战：本 tick 的战斗全部结算完后，再统一处理所有核心毁灭。
+    void resolve_region_eliminations();
     void check_end();
     [[nodiscard]] bool can_place(int p, CardKind kind, int x, int y) const;
     // 建筑放置：是否压到已有建筑/塔/基地

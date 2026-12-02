@@ -975,7 +975,10 @@ bool Sim::pick_building_target(int p, const Unit& unit, Target& out) const {
             }
         }
 
-        if (base_exposed(e)) {
+        // 地区战没有"裸露"概念：敌方兵团可以直接攻击基地核心，
+        // 塔只负责用火力掩护核心（塔的索敌/开火仍走 tick_towers）。
+        const bool base_target = config_.region_battle ? enemy.base_hp > 0 : base_exposed(e);
+        if (base_target) {
             const Point base = base_pos_[static_cast<std::size_t>(e)];
             const int d = dist2(unit.x, unit.y, base.x, base.y);
             if (!found || d < best) {
@@ -1042,6 +1045,8 @@ bool Sim::pick_target(int p, const Unit& unit, int aggro, Target& out) const {
     const ResourceNode* chosen = nullptr;
     for (const auto& node : nodes_) {
         if (!node.active || node.owner == p) continue;
+        // 个人据点只是基地位置节点，不参与"顺路占点"的牵引，否则部队会绕回敌方基地原地。
+        if (config_.region_battle && node.kind == NodeKind::HomeOutpost) continue;
         const int d = dist2(unit.x, unit.y, node.x, node.y);
         if (d < node_best) {
             node_best = d;
@@ -1074,15 +1079,26 @@ void Sim::apply_damage(int p, Unit& attacker, const Target& target) {
     // 打建筑加成：普通单位 130%，攻城车 260%。
     // 130% 是调出来的：150% 时前 20 秒就能推掉一家，100% 时塔又太硬、对局拖到超时。
     // 只有攻城兵能有效拆建筑：普通兵 35%，攻城兵 300%
-    const int building_mult = is_siege_unit(attacker.type) ? kSiegeBuildingDamagePercent
-                                                          : kNormalBuildingDamagePercent;
+    const int siege_percent = is_siege_unit(attacker.type) ? kSiegeBuildingDamagePercent
+                                                           : kNormalBuildingDamagePercent;
+    // 地区战加时：全体兵团对玩家基地 / 塔 / 建筑的攻城伤害 +50%。
+    // 两个攻城倍率在同一个表达式里相乘、最后只做一次整数除法，
+    // 避免先把 35%×150% 截成 52% 再乘（35%×150% 应为 52.5%）。
+    // 打单位、中央守军核心和法术/总部支援等非攻城来源不受影响。
+    const bool player_structure = target.kind == Target::Kind::Base ||
+                                  target.kind == Target::Kind::Tower ||
+                                  target.kind == Target::Kind::Building;
+    const int overtime_percent =
+        in_overtime() && player_structure ? kRegionOvertimeSiegePercent : 100;
+    const int structure_percent_divisor = 100 * 100;
     switch (target.kind) {
         case Target::Kind::Node:
             break;
         case Target::Kind::TownCore: {
             if (target.index < 0 || target.index >= static_cast<int>(nodes_.size())) return;
             ResourceNode& node = nodes_[static_cast<std::size_t>(target.index)];
-            node.core_hp = std::max(0, node.core_hp - dmg * building_mult / 100);
+            node.core_hp = std::max(
+                0, node.core_hp - dmg * siege_percent * overtime_percent / structure_percent_divisor);
             break;
         }
         case Target::Kind::Unit: {
@@ -1098,7 +1114,7 @@ void Sim::apply_damage(int p, Unit& attacker, const Target& target) {
         case Target::Kind::Tower: {
             for (auto& tower : players_[static_cast<std::size_t>(target.owner)].towers) {
                 if (tower.id != target.index) continue;
-                tower.hp -= dmg * building_mult / 100;
+                tower.hp -= dmg * siege_percent * overtime_percent / structure_percent_divisor;
                 break;
             }
             break;
@@ -1106,11 +1122,13 @@ void Sim::apply_damage(int p, Unit& attacker, const Target& target) {
         case Target::Kind::Building: {
             auto& buildings = players_[static_cast<std::size_t>(target.owner)].buildings;
             if (target.index < 0 || target.index >= static_cast<int>(buildings.size())) return;
-            buildings[static_cast<std::size_t>(target.index)].hp -= dmg * building_mult / 100;
+            buildings[static_cast<std::size_t>(target.index)].hp -=
+                dmg * siege_percent * overtime_percent / structure_percent_divisor;
             break;
         }
         case Target::Kind::Base: {
-            players_[static_cast<std::size_t>(target.owner)].base_hp -= dmg * building_mult / 100;
+            players_[static_cast<std::size_t>(target.owner)].base_hp -=
+                dmg * siege_percent * overtime_percent / structure_percent_divisor;
             break;
         }
     }
@@ -1170,8 +1188,21 @@ int Sim::hq_unlock_tick() const {
 }
 
 int Sim::remaining_ticks() const {
+    if (config_.region_battle) {
+        // 正常阶段 -> 加时：snapshot 里的 remaining 表示"当前阶段还剩多久"。
+        // match_ticks() 本身不变（MatchStart 的 total_seconds 仍是正常阶段时长），
+        // 客户端靠 snapshot tick >= total_seconds * 20 识别加时。
+        const int normal_end = match_ticks();
+        if (tick_ < normal_end) return normal_end - tick_;
+        const int overtime_end = normal_end + kRegionOvertimeTicks;
+        return tick_ < overtime_end ? overtime_end - tick_ : 0;
+    }
     const int total = match_ticks();
     return total > tick_ ? total - tick_ : 0;
+}
+
+bool Sim::in_overtime() const {
+    return config_.region_battle && tick_ >= match_ticks();
 }
 
 int Sim::day_phase_percent() const { return (tick_ % kDayCycleTicks) * 100 / kDayCycleTicks; }
@@ -1695,10 +1726,12 @@ int Sim::prototype_weather_left() const {
 
 Barricade Sim::make_barricade(int p, int x, int y) const {
     const Point base = base_position(p);
+    // 地区战的墙要陪整局走完：包括正常阶段和最长加时。
+    const int until = config_.region_battle ? match_ticks() + kRegionOvertimeTicks + 1
+                                            : tick_ + kPrototypeWallTicks;
     return Barricade{
         Point{x / kTileSize * kTileSize + kTileSize / 2, y / kTileSize * kTileSize + kTileSize / 2},
-        p, config_.region_battle ? match_ticks() + 1 : tick_ + kPrototypeWallTicks,
-        std::abs(x - base.x) >= std::abs(y - base.y)};
+        p, until, std::abs(x - base.x) >= std::abs(y - base.y)};
 }
 
 bool Sim::can_place_barricade(const Barricade& wall) const {
@@ -2262,67 +2295,55 @@ void Sim::tick_node_guard(ResourceNode& node) {
 void Sim::tick_region_objectives() {
     if (tick_ < opening_ticks()) return;
 
+    // 地区战里除中央外只有个人据点（HomeOutpost）：它们只是基地位置节点，
+    // 不参与站圈占领、不转让领地、也不淘汰。这里把它们的状态固定成"不可占"。
+    for (std::size_t i = 1; i < nodes_.size(); ++i) {
+        ResourceNode& home = nodes_[i];
+        if (home.kind != NodeKind::HomeOutpost) continue;
+        home.contested = false;
+        home.capturer = -1;
+        home.progress = 0;
+    }
+
     auto& objective = nodes_.front();
     if (objective.core_hp > 0) tick_node_guard(objective);
 
-    // 同一 tick 的占领用同一份兵团状态判定，再统一结算失守。
-    std::array<int, kPlayers + 1> captures;
-    captures.fill(-1);
-    for (std::size_t i = 0; i < nodes_.size(); ++i) {
-        auto& node = nodes_[i];
-        std::array<bool, kPlayers> present{};
-        int occupants = 0;
-        int sole = -1;
-        for (int p = 0; p < kPlayers; ++p) {
-            if (eliminated(p)) continue;
-            const auto& units = player(p).units;
-            present[p] = std::any_of(units.begin(), units.end(), [&](const Unit& unit) {
-                return unit.hp > 0 && dist2(unit.x, unit.y, node.x, node.y) <= node.radius * node.radius;
-            });
-            if (present[p]) {
-                ++occupants;
-                sole = p;
-            }
-        }
-        node.contested = occupants > 1;
-        if (node.capturer >= 0 && !present[node.capturer]) {
-            node.capturer = -1;
-            node.progress = 0;
-        }
-        if (occupants != 1 || sole == node.owner) continue;
-
-        node.capturer = sole;
-        if (++node.progress >= kNodeCaptureTicks) {
-            captures[i] = sole;
-            node.capturer = -1;
-            node.progress = 0;
-        }
-    }
-
+    // 中央沿用现有占领规则：单方驻留 5 秒，交战时暂停进度。
+    std::array<bool, kPlayers> present{};
+    int occupants = 0;
+    int sole = -1;
     for (int p = 0; p < kPlayers; ++p) {
-        if (captures[p + 1] >= 0 && nodes_[p + 1].owner == p) eliminate(p);
-    }
-    bool changed = false;
-    for (std::size_t i = 1; i < nodes_.size(); ++i) {
-        auto& node = nodes_[i];
-        if (captures[i] >= 0) {
-            node.owner = eliminated(captures[i]) ? -1 : captures[i];
-        } else if (node.owner >= 0 && eliminated(node.owner)) {
-            node.owner = -1;
-        } else {
-            continue;
+        if (eliminated(p)) continue;
+        const auto& units = player(p).units;
+        present[p] = std::any_of(units.begin(), units.end(), [&](const Unit& unit) {
+            return unit.hp > 0 &&
+                   dist2(unit.x, unit.y, objective.x, objective.y) <= objective.radius * objective.radius;
+        });
+        if (present[p]) {
+            ++occupants;
+            sole = p;
         }
-        claim_territory(node.owner, node.x, node.y, kInitialTerritoryTiles);
-        changed = true;
     }
-    if (changed) recount_territory();
+    objective.contested = occupants > 1;
+    if (objective.capturer >= 0 && !present[objective.capturer]) {
+        objective.capturer = -1;
+        objective.progress = 0;
+    }
+    if (occupants == 1 && sole != objective.owner) {
+        objective.capturer = sole;
+        if (++objective.progress >= kNodeCaptureTicks) {
+            // 换主只提供行动点上限 +1（prototype_capacity），不结束比赛。
+            objective.owner = sole;
+            objective.core_hp = 0;
+            objective.capturer = -1;
+            objective.progress = 0;
+        }
+    }
 
-    if (objective.owner >= 0 && eliminated(objective.owner)) objective.owner = -1;
-    if (captures[0] >= 0 && !eliminated(captures[0])) {
-        objective.owner = winner_ = captures[0];
-        objective.core_hp = 0;
-        phase_ = MatchPhase::Finished;
-        reason_ = WinReason::RegionCaptured;
+    if (objective.owner >= 0 && eliminated(objective.owner)) {
+        objective.owner = -1;
+        objective.progress = 0;
+        objective.capturer = -1;
     }
 }
 
@@ -2520,6 +2541,7 @@ void Sim::rebuild_flow() {
 
 bool Sim::holding_for_node(int p, const Unit& unit) const {
     for (const auto& node : nodes_) {
+        if (node.kind == NodeKind::HomeOutpost) continue;
         if (node.owner == p || !node.active || node.core_hp > 0) continue;
         // 用每个片区自己的半径：以前写死 240，小队会在半径 240 停住，
         // 而小片区半径只有 160 —— 结果永远站在圈外，占点进度一直是 0
@@ -2901,14 +2923,44 @@ int Sim::alive_count() const {
     return alive;
 }
 
+// 地区战：本 tick 的战斗全部结算完之后，再统一处理所有核心毁灭。
+// 同一 tick 内多家的核心可以同时归零（同时全灭 = 平局）；某一方核心先归零也不会
+// 在本 tick 提前清掉它的兵团，因此它仍能打出此前已经合法的回击。
+void Sim::resolve_region_eliminations() {
+    for (int p = 0; p < kPlayers; ++p) {
+        const PlayerState& state = players_[static_cast<std::size_t>(p)];
+        if (!state.eliminated && state.base_hp <= 0) eliminate(p);
+    }
+}
+
 void Sim::check_end() {
     if (phase_ != MatchPhase::Playing) return;
 
     if (config_.region_battle) {
-        if (tick_ < match_ticks() && alive_count() > 0) return;
-        phase_ = MatchPhase::Finished;
-        winner_ = nodes_.front().owner;
-        reason_ = winner_ >= 0 || config_.region_owner < 0 ? WinReason::RegionHeld : WinReason::TimeoutDraw;
+        resolve_region_eliminations();
+        const int alive = alive_count();
+        if (alive <= 1) {
+            // 只剩最后一家 -> BaseDestroyed；同 tick 全灭也沿用 BaseDestroyed，
+            // 只是不设胜者（winner = -1，wire 发 255），由客户端显示同时全灭。
+            phase_ = MatchPhase::Finished;
+            winner_ = -1;
+            reason_ = WinReason::BaseDestroyed;
+            if (alive == 1) {
+                for (int p = 0; p < kPlayers; ++p) {
+                    if (!players_[static_cast<std::size_t>(p)].eliminated) {
+                        winner_ = p;
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+        // 正常阶段结束后仍有多家存活：进入最多 360 秒加时，加时打完还多家则平局。
+        if (tick_ >= match_ticks() + kRegionOvertimeTicks) {
+            phase_ = MatchPhase::Finished;
+            winner_ = -1;
+            reason_ = WinReason::TimeoutDraw;
+        }
         return;
     }
 
@@ -2970,8 +3022,25 @@ void Sim::eliminate(int p) {
     state.base_hp = 0;
     state.units.clear();
     state.buildings.clear();
-    if (config_.region_battle) state.towers.clear();
-    else for (auto& tower : state.towers) tower.hp = 0;
+    if (config_.region_battle) {
+        state.towers.clear();
+        // 地区战：领地占有归中立；个人据点只是基地位置节点，淘汰后 owner = -1。
+        // 顺势清掉中央归属，其他方可以继续争夺（中央核心/炮台的既有行为不变）。
+        for (auto& owner : tile_owner_) {
+            if (owner == static_cast<std::int8_t>(p)) owner = -1;
+        }
+        for (auto& node : nodes_) {
+            if (node.owner != p) continue;
+            node.owner = -1;
+            node.progress = 0;
+            node.capturer = -1;
+            node.contested = false;
+        }
+        // 立刻重算并刷新所有领地掩码，下一帧 snapshot/territory 就是同步后的状态。
+        recount_territory();
+    } else {
+        for (auto& tower : state.towers) tower.hp = 0;
+    }
 }
 
 void Sim::advance() {

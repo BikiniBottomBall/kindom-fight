@@ -8,10 +8,17 @@ rem     "demo.ps1 is not digitally signed ... cannot be run on this system"
 rem This wrapper calls PowerShell with -ExecutionPolicy Bypass for this one
 rem process only, so nothing machine-wide is changed.
 rem
-rem Usage:  double-click, or  run-demo.cmd [--prototype ^| --region] [port]
+rem Usage:  double-click, or  run-demo.cmd [--standard ^| --prototype ^| --region] [port]
+rem         Default (no mode): region battle, i.e. the same as --region.
 
 setlocal
-set MODE=
+rem Default to region battle so double-clicking does not silently enter the old
+rem 40-card standard mode. Pass --standard explicitly for the old mode.
+set MODE=-Region
+if /I "%~1"=="--standard" (
+    set MODE=
+    shift
+)
 if /I "%~1"=="--prototype" (
     set MODE=-Prototype
     shift

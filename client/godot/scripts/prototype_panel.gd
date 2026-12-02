@@ -83,7 +83,8 @@ func _button(label: String, offset: Vector2, width: float) -> Button:
 	return button
 
 
-func refresh(snap: Dictionary, cards: Dictionary, my_player: int, selected_slot: int, squad_slot: int) -> void:
+func refresh(snap: Dictionary, cards: Dictionary, my_player: int, selected_slot: int, squad_slot: int,
+		base_max: int = 0) -> void:
 	var state: Dictionary = snap.get("prototype", {})
 	if state.is_empty():
 		return
@@ -128,24 +129,32 @@ func refresh(snap: Dictionary, cards: Dictionary, my_player: int, selected_slot:
 		elif int(node.capturer) >= 0:
 			outpost_status = "占领中 %d%%" % int(node.progress)
 		elif int(node.owner) == my_player:
-			outpost_status = "我方控制"
+			outpost_status = "我方 · 行动点上限 +1" if region else "我方控制"
 		elif int(node.owner) >= 0:
-			outpost_status = "%d 号控制" % (int(node.owner) + 1)
-		elif region and int(node.core_max) > 0:
-			outpost_status = "地方联盟控制"
+			if region:
+				outpost_status = "%d 号 · 行动点上限 +1" % (int(node.owner) + 1)
+			else:
+				outpost_status = "%d 号控制" % (int(node.owner) + 1)
+		elif region and int(node.core_hp) > 0:
+			outpost_status = "地方守军"
+		elif region:
+			outpost_status = "中立"
 	var storm_left := int(state.storm_left)
 	var weather := "风暴 %ds · 灵能教团回资源更快" % storm_left if storm_left > 0 else "晴"
 	var capacity := int(state.capacity)
 	var resource := int(state.resource)
 	capacity_label.text = "资源 %d/%d · %d 秒回 1    基地 %d    据点 %s    %s" % [
 		resource, capacity, int(state.regen_seconds), int(snap.bases[my_player]), outpost_status, weather]
-	if region and snap.nodes.size() > my_player + 1:
-		var home: Dictionary = snap.nodes[my_player + 1]
-		var home_status := "争夺中" if (int(home.flags) & 4) != 0 else "我方控制"
-		if int(home.capturer) >= 0:
-			home_status += " · 敌方占领 %d%%" % int(home.progress)
-		capacity_label.text = "行动点 %d/%d    牌堆 %d    个人据点 %s    地区关键据点 %s    %s" % [
-			resource, capacity, int(state.get("deck_count", 0)), home_status, outpost_status, weather]
+	if region:
+		var my_base_hp := int(snap.bases[my_player])
+		var base_status := "已摧毁"
+		if my_base_hp > 0:
+			if base_max > 0:
+				base_status = "存活 %d/%d" % [my_base_hp, base_max]
+			else:
+				base_status = "存活 %d" % my_base_hp
+		capacity_label.text = "行动点 %d/%d    牌堆 %d    基地核心 %s    中央 %s    %s" % [
+			resource, capacity, int(state.get("deck_count", 0)), base_status, outpost_status, weather]
 	var talent := int(state.talent)
 	for branch in talent_buttons.size():
 		talent_buttons[branch].disabled = not tower_online or talent != 0

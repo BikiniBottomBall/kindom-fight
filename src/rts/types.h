@@ -358,6 +358,13 @@ inline constexpr int kRegionDeckSize = 12;
 inline constexpr int kRegionHandSize = 5;
 inline constexpr int kRegionMaxSquads = 12;  // 兵团句柄上限（每张兵团卡一个）
 
+// 地区战正常阶段结束后若仍有多家存活，进入最多 360 秒加时。
+// 加时期间全体兵团对玩家基地 / 塔 / 建筑的攻城伤害 +50%：
+// 在既有攻城倍率之后组合（普通兵团 35% → 52%，攻城兵 300% → 450%），全程整数。
+inline constexpr int kRegionOvertimeSeconds = 6 * 60;
+inline constexpr int kRegionOvertimeTicks = kRegionOvertimeSeconds * kTickHz;
+inline constexpr int kRegionOvertimeSiegePercent = 150;
+
 // 可入牌库的卡：5 种兵团卡 + 4 张一次性战术（含两张主线法术原型）。
 // 单卡最多 kMaxCardCopies 张，9 种 × 2 = 18 张可选空间，够拼 12 张。
 inline constexpr std::array<int, 9> kRegionDeckPool{

@@ -85,6 +85,30 @@ void hold_region_point(Sim& sim, int player, Point point) {
     const_cast<PlayerState&>(sim.player(player)).units.push_back(unit);
 }
 
+// 领地掩码里某个世界坐标所在的 4×4 格是否属于该玩家（和服务器放置预览同源）。
+bool mask_owned_at(const Sim& sim, int player, Point point) {
+    const auto& mask = sim.territory_mask(player);
+    const int mask_cols = kCols / kFootprintTiles;
+    const int col = (point.x / kTileSize) / kFootprintTiles;
+    const int row = (point.y / kTileSize) / kFootprintTiles;
+    if (col < 0 || row < 0 || col >= mask_cols) return false;
+    const std::size_t index = static_cast<std::size_t>(row * mask_cols + col);
+    return index < mask.size() && mask[index] != 0;
+}
+
+// 直接拿一支真实兵团出来：用地区战出牌流程部署，再把它摆到目标附近。
+Unit& deploy_region_squad(Sim& sim, int player, Point at) {
+    const Point base = sim.base_position(player);
+    CHECK(sim.play_card(player, 0, base.x, base.y) == PlayResult::Ok);
+    Unit& squad = const_cast<Unit&>(sim.player(player).units.front());
+    squad.x = at.x;
+    squad.y = at.y;
+    squad.order_x = -1;
+    squad.order_y = -1;
+    squad.cd = 0;
+    return squad;
+}
+
 }  // namespace
 
 TEST(SimRequiresFourValidDecks) {
@@ -261,84 +285,228 @@ TEST(PrototypeTimeoutDoesNotRewardHigherStartingHealth) {
     CHECK_EQ(sim.winner(), -1);
 }
 
-TEST(RegionCapturePausesAndTransfersAnEnemyHome) {
+TEST(RegionHomeOutpostCannotBeCapturedOrTransferred) {
     Sim sim;
     MatchConfig config;
     config.prototype = config.region_battle = true;
     CHECK(sim.start({}, config));
     CHECK_EQ(sim.nodes().size(), 5u);
     if (sim.nodes().size() != 5) return;
-    CHECK(sim.nodes().front().kind == NodeKind::RegionObjective);
-    CHECK(sim.nodes().front().core_hp > 0);
     const Point enemy_home = sim.base_position(1);
-    const Point build_site{enemy_home.x + 160, enemy_home.y};
     CHECK(sim.nodes()[2].kind == NodeKind::HomeOutpost);
     CHECK_EQ(sim.nodes()[2].owner, 1);
-    CHECK(sim.build_tower(0, build_site.x, build_site.y) == PlayResult::BadPlacement);
+    CHECK(mask_owned_at(sim, 1, enemy_home));
+    CHECK(!mask_owned_at(sim, 0, enemy_home));
+
+    // 站在敌方个人据点圈里不再能占领/转让领地，也不能淘汰对方。
     hold_region_point(sim, 0, enemy_home);
-    while (sim.tick() < sim.opening_ticks() - 1) sim.advance();
-    for (int i = 0; i < 40; ++i) sim.advance();
-    CHECK_EQ(sim.nodes()[2].progress, 40);
-
-    hold_region_point(sim, 2, enemy_home);
-    for (int i = 0; i < 65; ++i) sim.advance();
-    CHECK(sim.nodes()[2].contested);
-    CHECK_EQ(sim.nodes()[2].progress, 40);
+    for (int i = 0; i < sim.opening_ticks() + kNodeCaptureTicks + 10; ++i) sim.advance();
     CHECK(!sim.eliminated(1));
-    const_cast<PlayerState&>(sim.player(2)).units.clear();
-    for (int i = 40; i < kNodeCaptureTicks; ++i) sim.advance();
-    CHECK(sim.eliminated(1));
-    CHECK_EQ(sim.nodes()[2].owner, 0);
-    CHECK(sim.build_tower(0, build_site.x, build_site.y) == PlayResult::Ok);
-
-    hold_region_point(sim, 0, sim.base_position(2));
-    hold_region_point(sim, 0, sim.base_position(3));
-    for (int i = 0; i < kNodeCaptureTicks; ++i) sim.advance();
-    CHECK_EQ(sim.alive_count(), 1);
-    CHECK(sim.phase() == MatchPhase::Playing);
+    CHECK_EQ(sim.alive_count(), kPlayers);
+    CHECK_EQ(sim.nodes()[2].owner, 1);
+    CHECK_EQ(sim.nodes()[2].progress, 0);
+    CHECK(mask_owned_at(sim, 1, enemy_home));
+    CHECK(!mask_owned_at(sim, 0, enemy_home));
 }
 
-TEST(RegionObjectiveCaptureWinsBeforeTimeout) {
+TEST(RegionCenterCaptureChangesOwnerAndActionPointCapOnly) {
     Sim sim;
     MatchConfig config;
     config.prototype = config.region_battle = true;
     config.region_owner = 2;
+    config.match_seconds = 120;
     CHECK(sim.start({}, config));
     CHECK_EQ(sim.nodes().front().owner, 2);
+    CHECK_EQ(sim.prototype_capacity(2), 2);  // 1 基础 + 中央
+    CHECK_EQ(sim.prototype_capacity(1), 1);
+
     hold_region_point(sim, 1, kCenter);
-    while (sim.tick() < sim.opening_ticks() + kNodeCaptureTicks - 1) sim.advance();
-    CHECK(sim.phase() == MatchPhase::Finished);
-    CHECK(sim.reason() == WinReason::RegionCaptured);
-    CHECK_EQ(sim.winner(), 1);
-    CHECK_EQ(sim.alive_count(), 4);
+    for (int i = 0; i < sim.opening_ticks() + kNodeCaptureTicks; ++i) sim.advance();
+    CHECK_EQ(sim.nodes().front().owner, 1);
+    CHECK(sim.phase() == MatchPhase::Playing);
+    CHECK_EQ(sim.winner(), -1);
+    CHECK_EQ(sim.prototype_capacity(1), 2);
+    CHECK_EQ(sim.prototype_capacity(2), 1);
+
+    // 换主只转移行动点上限，不再判 RegionCaptured 结束比赛。
+    const_cast<PlayerState&>(sim.player(1)).units.clear();
+    hold_region_point(sim, 3, kCenter);
+    for (int i = 0; i < kNodeCaptureTicks + 2; ++i) sim.advance();
+    CHECK_EQ(sim.nodes().front().owner, 3);
+    CHECK_EQ(sim.prototype_capacity(3), 2);
+    CHECK_EQ(sim.prototype_capacity(1), 1);
+    CHECK(sim.phase() == MatchPhase::Playing);
 }
 
-TEST(RegionDeadlineFavorsItsHolderIncludingTheMinorAlliance) {
+TEST(RegionOvertimeStartsAfterNormalTimeAndDrawsAtItsEnd) {
+    Sim sim;
     MatchConfig config;
     config.prototype = config.region_battle = true;
     config.match_seconds = 30;
-    for (const int owner : {-1, 2}) {
-        Sim sim;
-        config.region_owner = owner;
-        CHECK(sim.start({}, config));
-        for (int i = 0; i < sim.match_ticks(); ++i) sim.advance();
-        CHECK(sim.phase() == MatchPhase::Finished);
-        CHECK(sim.reason() == WinReason::RegionHeld);
-        CHECK_EQ(sim.winner(), owner);
-    }
+    CHECK(sim.start({}, config));
+    CHECK_EQ(sim.match_ticks(), 30 * kTickHz);
+    CHECK_EQ(sim.remaining_ticks(), sim.match_ticks());
+    CHECK(!sim.in_overtime());
+
+    for (int i = 0; i < sim.match_ticks() - 1; ++i) sim.advance();
+    CHECK(!sim.in_overtime());
+    CHECK_EQ(sim.remaining_ticks(), 1);
+    sim.advance();
+    CHECK_EQ(sim.tick(), sim.match_ticks());
+    CHECK(sim.phase() == MatchPhase::Playing);
+    CHECK(sim.in_overtime());
+    CHECK_EQ(sim.remaining_ticks(), kRegionOvertimeTicks);
+
+    for (int i = 1; i < kRegionOvertimeTicks; ++i) sim.advance();
+    CHECK_EQ(sim.tick(), sim.match_ticks() + kRegionOvertimeTicks - 1);
+    CHECK(sim.phase() == MatchPhase::Playing);
+    CHECK_EQ(sim.remaining_ticks(), 1);
+    sim.advance();
+    CHECK(sim.phase() == MatchPhase::Finished);
+    CHECK_EQ(sim.winner(), -1);
+    CHECK(sim.reason() == WinReason::TimeoutDraw);
+    CHECK_EQ(sim.alive_count(), kPlayers);
 }
 
-TEST(RegionCaptureCannotWinOnTheSameTickItsPlayerIsEliminated) {
+TEST(RegionOvertimeRaisesSiegeDamageByHalf) {
+    Sim sim;
+    MatchConfig config;
+    config.prototype = config.region_battle = true;
+    config.match_seconds = 30;
+    CHECK(sim.start({}, config));
+
+    const Point enemy_base = sim.base_position(1);
+    const_cast<PlayerState&>(sim.player(1)).base_hp = 100000;  // 留足够血量观察单次伤害
+    deploy_region_squad(sim, 0, Point{enemy_base.x + 40, enemy_base.y});
+
+    int previous = sim.base_hp(1);
+    int normal_delta = 0;
+    while (sim.tick() < sim.match_ticks()) {
+        sim.advance();
+        if (sim.base_hp(1) != previous) {
+            normal_delta = previous - sim.base_hp(1);
+            break;
+        }
+    }
+    CHECK(normal_delta > 0);
+
+    while (sim.tick() < sim.match_ticks()) sim.advance();
+    CHECK(sim.in_overtime());
+    int overtime_delta = 0;
+    for (int i = 0; i < 64 && overtime_delta == 0; ++i) {
+        const int before = sim.base_hp(1);
+        sim.advance();
+        if (sim.base_hp(1) != before) overtime_delta = before - sim.base_hp(1);
+    }
+    CHECK(overtime_delta > 0);
+    CHECK_EQ(overtime_delta, normal_delta * kRegionOvertimeSiegePercent / 100);
+}
+
+TEST(RegionRealSquadDestroysCoreAndCleansUpFaction) {
     Sim sim;
     MatchConfig config;
     config.prototype = config.region_battle = true;
     CHECK(sim.start({}, config));
-    hold_region_point(sim, 0, kCenter);
-    hold_region_point(sim, 1, sim.base_position(0));
-    while (sim.tick() < sim.opening_ticks() + kNodeCaptureTicks - 1) sim.advance();
-    CHECK(sim.eliminated(0));
-    CHECK_EQ(sim.nodes().front().owner, -1);
+    const Point enemy_base = sim.base_position(1);
+    const Point tower_site{enemy_base.x + 160, enemy_base.y};
+    CHECK(sim.build_tower(1, tower_site.x, tower_site.y) == PlayResult::Ok);
+    for (int i = 0; i < kBuildTicks; ++i) sim.advance();
+    CHECK(sim.prototype_tower_online(1));
+
+    // 让玩家 1 同时占着中央，淘汰时中央归属必须清空。
+    const_cast<ResourceNode&>(sim.nodes().front()).owner = 1;
+    const int territory_version = sim.territory_version(1);
+
+    deploy_region_squad(sim, 0, Point{enemy_base.x + 40, enemy_base.y});
+    const_cast<PlayerState&>(sim.player(1)).base_hp = 60;
+    const int squad_hp = sim.player(0).units.front().hp;
+
+    bool damaged_by_tower = false;
+    for (int i = 0; i < 400 && !sim.eliminated(1); ++i) {
+        sim.advance();
+        if (sim.player(0).units.front().hp < squad_hp) damaged_by_tower = true;
+    }
+    CHECK(damaged_by_tower);          // 塔用火力掩护核心
+    CHECK(sim.eliminated(1));
+    CHECK_EQ(sim.base_hp(1), 0);
     CHECK(sim.phase() == MatchPhase::Playing);
+    CHECK_EQ(sim.alive_count(), 3);
+    CHECK(sim.player(1).units.empty());
+    CHECK(sim.player(1).buildings.empty());
+    CHECK(sim.player(1).towers.empty());
+    CHECK_EQ(sim.nodes()[2].owner, -1);        // 个人据点保留位置，owner 清成中立
+    CHECK_EQ(sim.nodes().front().owner, -1);   // 中央归属清空，其他方可继续争夺
+    CHECK_EQ(sim.resources(1).territory, 0);
+    CHECK(sim.territory_version(1) > territory_version);
+    for (const auto cell : sim.territory_mask(1)) CHECK_EQ(cell, 0);
+}
+
+TEST(RegionAllCoresDestroyedInSameTickIsADraw) {
+    Sim sim;
+    MatchConfig config;
+    config.prototype = config.region_battle = true;
+    CHECK(sim.start({}, config));
+    const Point bases[kPlayers] = {sim.base_position(0), sim.base_position(1),
+                                   sim.base_position(2), sim.base_position(3)};
+    // 每家用一支真实兵团打下一家基地，四家核心都在同一 tick 归零。
+    for (int p = 0; p < kPlayers; ++p) {
+        const Point target = bases[(p + 1) % kPlayers];
+        deploy_region_squad(sim, p, Point{target.x + 40, target.y});
+        const_cast<Unit&>(sim.player(p).units.front()).cd = 0;
+    }
+    for (int p = 0; p < kPlayers; ++p) const_cast<PlayerState&>(sim.player(p)).base_hp = 1;
+
+    sim.advance();
+    CHECK_EQ(sim.alive_count(), 0);
+    CHECK(sim.phase() == MatchPhase::Finished);
+    CHECK_EQ(sim.winner(), -1);
+    CHECK(sim.reason() == WinReason::BaseDestroyed);  // 沿用普通模式"无胜者的 BaseDestroyed"
+    for (int p = 0; p < kPlayers; ++p) {
+        CHECK(sim.eliminated(p));
+        CHECK(sim.player(p).units.empty());
+    }
+}
+
+TEST(RegionCoreDestroyedEarlyStillCounterattacksInSameTick) {
+    Sim sim;
+    MatchConfig config;
+    config.prototype = config.region_battle = true;
+    CHECK(sim.start({}, config));
+    // 先把 tick 推到 4 的倍数，让本 tick 的行动顺序是 0,1,2,3。
+    for (int i = 0; i < 3; ++i) sim.advance();
+    CHECK_EQ(sim.tick(), 3);
+
+    const Point base0 = sim.base_position(0);
+    const Point base1 = sim.base_position(1);
+    deploy_region_squad(sim, 0, Point{base1.x + 40, base1.y});
+    deploy_region_squad(sim, 1, Point{base0.x + 40, base0.y});
+    const_cast<PlayerState&>(sim.player(0)).base_hp = 1;
+    const_cast<PlayerState&>(sim.player(1)).base_hp = 1;
+
+    sim.advance();
+    CHECK_EQ(sim.tick(), 4);  // 行动顺序 0,1,2,3：0 先拆 1 的核心，1 仍能在本 tick 回击 0
+    CHECK(sim.eliminated(0));
+    CHECK(sim.eliminated(1));
+    CHECK_EQ(sim.alive_count(), 2);
+    CHECK(sim.phase() == MatchPhase::Playing);
+}
+
+TEST(RegionLastFactionStandingWinsImmediately) {
+    Sim sim;
+    MatchConfig config;
+    config.prototype = config.region_battle = true;
+    CHECK(sim.start({}, config));
+    for (int p = 1; p < kPlayers; ++p) const_cast<PlayerState&>(sim.player(p)).base_hp = 0;
+    sim.advance();
+    CHECK(sim.phase() == MatchPhase::Finished);
+    CHECK(sim.reason() == WinReason::BaseDestroyed);
+    CHECK_EQ(sim.winner(), 0);
+    CHECK_EQ(sim.alive_count(), 1);
+    for (int p = 1; p < kPlayers; ++p) {
+        CHECK(sim.eliminated(p));
+        CHECK_EQ(sim.resources(p).territory, 0);
+        CHECK_EQ(sim.nodes()[static_cast<std::size_t>(p) + 1].owner, -1);
+    }
 }
 
 TEST(RegionWallsLastUntilTheMatchEnds) {
@@ -377,9 +545,11 @@ TEST(RegionWallsLastUntilTheMatchEnds) {
     CHECK(sim.play_card(0, wall_slot, wall_at.x, wall_at.y) == PlayResult::Ok);
     CHECK_EQ(sim.prototype_walls().size(), 1u);
     if (sim.prototype_walls().empty()) return;
-    // 地区战的墙按整局算，不再走 26 秒的临时墙。
-    CHECK_EQ(sim.prototype_walls().front().until, sim.match_ticks() + 1);
-    for (int i = 0; i < kPrototypeWallTicks + 60; ++i) sim.advance();
+    // 地区战的墙要陪完整局：正常阶段 + 最长加时，不再走 26 秒的临时墙。
+    CHECK_EQ(sim.prototype_walls().front().until,
+             sim.match_ticks() + kRegionOvertimeTicks + 1);
+    while (sim.tick() < sim.match_ticks() + 100) sim.advance();
+    CHECK(sim.in_overtime());
     CHECK_EQ(sim.prototype_walls().size(), 1u);
 }
 
@@ -401,6 +571,91 @@ TEST(RegionAiCanOpenWithoutHumanInput) {
         CHECK(!sim.eliminated(p));
         CHECK(!sim.player(p).towers.empty() || !sim.player(p).buildings.empty());
     }
+}
+
+TEST(RegionAiSplitsDefenseAndKeepsAdvancing) {
+    Sim sim;
+    MatchConfig config;
+    config.prototype = config.region_battle = true;
+    CHECK(sim.start({}, config));
+    const Point base = sim.base_position(0);
+    CHECK(sim.play_card(0, 0, base.x, base.y) == PlayResult::Ok);
+    for (int i = 0; i < kPrototypeResourceTicks; ++i) sim.advance();
+    CHECK(sim.play_card(0, 1, base.x + 80, base.y) == PlayResult::Ok);
+
+    {
+        auto& own = const_cast<PlayerState&>(sim.player(0));
+        CHECK_EQ(own.units.size(), 2u);
+        if (own.units.size() != 2) return;
+        // 一支靠近基地，一支已经走到中央附近。
+        own.units[0].x = base.x + 90;
+        own.units[0].y = base.y;
+        own.units[0].order_x = own.units[0].order_y = -1;
+        own.units[1].x = kCenter.x;
+        own.units[1].y = kCenter.y;
+        own.units[1].order_x = own.units[1].order_y = -1;
+        own.build_ready_tick = sim.tick() + 100000;  // 跳过建造，只验证兵团调度
+    }
+    Unit enemy;
+    enemy.owner = 1;
+    enemy.hp = enemy.max_hp = 800;
+    enemy.x = base.x + 120;
+    enemy.y = base.y;
+    const_cast<PlayerState&>(sim.player(1)).units.push_back(enemy);
+
+    AiBrain brain;
+    brain.reset(0, 0x5EEDu);
+    brain.update(sim);
+
+    const Unit* defender = sim.prototype_squad(0, 0);
+    const Unit* attacker = sim.prototype_squad(0, 1);
+    CHECK(defender != nullptr);
+    CHECK(attacker != nullptr);
+    if (!defender || !attacker) return;
+    // 单独一支近家部队只拉回离基地最近的一支，另一支继续去中央/敌基地，不会全军回撤。
+    CHECK_EQ(defender->order_x, base.x);
+    CHECK_EQ(defender->order_y, base.y);
+    CHECK_EQ(attacker->order_x, kCenter.x);
+    CHECK_EQ(attacker->order_y, kCenter.y);
+}
+
+TEST(RegionAiPushesEnemyBasesInOvertime) {
+    Sim sim;
+    MatchConfig config;
+    config.prototype = config.region_battle = true;
+    config.match_seconds = 30;
+    CHECK(sim.start({}, config));
+    for (int i = 0; i < sim.match_ticks(); ++i) sim.advance();
+    CHECK(sim.phase() == MatchPhase::Playing);
+    CHECK(sim.in_overtime());
+
+    const Point base = sim.base_position(0);
+    CHECK(sim.play_card(0, 0, base.x, base.y) == PlayResult::Ok);
+    const_cast<PlayerState&>(sim.player(0)).build_ready_tick = sim.tick() + 100000;
+    AiBrain brain;
+    brain.reset(0, 0x5EEDu);
+    brain.update(sim);
+
+    const Unit* squad = sim.prototype_squad(0, 0);
+    CHECK(squad != nullptr);
+    if (!squad) return;
+    int victim = -1;
+    int best = 0x7FFFFFFF;
+    for (int p = 1; p < kPlayers; ++p) {
+        const Point enemy_base = sim.base_position(p);
+        const int dx = enemy_base.x - base.x;
+        const int dy = enemy_base.y - base.y;
+        const int distance = dx * dx + dy * dy;
+        if (distance < best) {
+            best = distance;
+            victim = p;
+        }
+    }
+    CHECK(victim >= 0);
+    if (victim < 0) return;
+    const Point target = sim.base_position(victim);
+    CHECK_EQ(squad->order_x, target.x);
+    CHECK_EQ(squad->order_y, target.y);
 }
 
 TEST(RegionDeckDrawsAndReturnsCardsAtTheRightEnd) {

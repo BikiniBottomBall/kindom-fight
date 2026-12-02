@@ -184,6 +184,10 @@ var zoom_buttons: Array[Button] = []
 var prototype_mode := false
 var region_mode := false
 var region_eliminated := false
+# 地区战正常阶段秒数（MatchStart.total_seconds）；tick >= 它 × 20 即进入加时。
+var region_normal_seconds := 0
+var region_overtime := false
+var overtime_label: Label
 var prototype_panel: Control
 var prototype_squad_slot := -1
 var prototype_order := 0
@@ -444,60 +448,245 @@ func _run_region_uitest() -> void:
 		return
 	var nodes: Array = snapshot.nodes
 	if nodes.size() != 5 or int(nodes[0].kind) != SnapshotParser.REGION_OBJECTIVE_KIND:
-		push_error("[uitest] 地区争夺战缺少关键据点或个人据点")
+		push_error("[uitest] 地区争夺战缺少中央据点或四家基地标记")
 		get_tree().quit(1)
 		return
 	if snapshot.get("hand", []).size() != 5:
 		push_error("[uitest] 地区战起手不是 5 张")
 		get_tree().quit(1)
 		return
+	# 基地标记沿用个人据点节点；血量读 snapshot.bases，满血读地图 S2C_MAP。
+	for p in 4:
+		var home := _region_home_node(p)
+		if home.is_empty():
+			push_error("[uitest] 缺少 %d 号基地标记" % p)
+			get_tree().quit(1)
+			return
+		if int(home.owner) != p or Vector2(home.x, home.y).distance_to(board.bases[p]) > 3.0:
+			push_error("[uitest] %d 号基地标记与个人据点位置不一致" % p)
+			get_tree().quit(1)
+			return
+		var maximum := int(base_max_hp[p]) if p < base_max_hp.size() else 0
+		if maximum <= 0 or int(snapshot.bases[p]) != maximum:
+			push_error("[uitest] %d 号基地核心开局血量异常：%d/%d" % [p, int(snapshot.bases[p]), maximum])
+			get_tree().quit(1)
+			return
+	print("[uitest] 四家基地核心标记与满血 %s 通过" % str(base_max_hp))
+
 	var base: Vector2 = board.bases[my_player]
-	var site := base + Vector2(160, 0)
-	# 领地掩码走单独的 S2C_Territory，晚于首帧快照到达；掩码没到就点，本地校验会直接吞掉这次点击。
+	var objective := Vector2(nodes[0].x, nodes[0].y)
+	var site := base + base.direction_to(objective) * 180.0
 	if not await _wait_until(func(): return board.territory_mask.size() > 0 and board.placement_ok_at(site), 5.0):
-		push_error("[uitest] 领地掩码未就绪或自选塔位不可建造")
-		get_tree().quit(1)
-		return
+		site = base + Vector2(160, 0)
+		if not await _wait_until(func(): return board.territory_mask.size() > 0 and board.placement_ok_at(site), 3.0):
+			push_error("[uitest] 领地掩码未就绪或自选塔位不可建造")
+			get_tree().quit(1)
+			return
 	prototype_panel.tower_button.pressed.emit()
 	_uitest_click_map(site)
 	if not await _wait_until(func(): return snapshot.towers.size() == 1, 4.0):
 		push_error("[uitest] 自选位置的前线塔没有开工")
 		get_tree().quit(1)
 		return
-	prototype_panel.card_buttons[0].pressed.emit()
-	_uitest_click_map(base)
-	if not await _wait_until(func(): return _prototype_squad_deployed(0), 4.0):
-		push_error("[uitest] 地区争夺战兵团未部署")
+	print("[uitest] 前线塔已开工")
+
+	# 兵团牌会补牌/涨行动点；尽量多部署几支，后面集中拆基地核心。
+	board.focus_on(base)
+	var deployed: int = await _region_deploy_squads(6, 90.0)
+	if deployed < 2:
+		push_error("[uitest] 只部署了 %d 支兵团，无法验证多兵团攻城" % deployed)
 		get_tree().quit(1)
 		return
-	# 兵团卡出掉后手牌已补一张：这里再确认一次补牌确实发生。
-	if not await _wait_until(func(): return not snapshot.get("hand", []).is_empty(), 4.0):
-		push_error("[uitest] 出牌后没有补牌")
-		get_tree().quit(1)
-		return
-	prototype_panel.squad_buttons[0].pressed.emit()
-	prototype_panel.order_buttons[1].pressed.emit()
-	var enemy: Vector2 = board.bases[1]
-	# 镜头默认只盖住地图一部分，敌基地常在视口外；点到窗口外的事件会被直接丢掉，先平移过去。
-	board.focus_on(enemy)
-	_uitest_click_map(enemy)
-	if not await _wait_until(func(): return int(snapshot.bases[1]) == 0 and match_active, 110.0):
-		push_error("[uitest] 个人据点易手没有淘汰其原主或错误终结比赛")
-		get_tree().quit(1)
-		return
-	# 兵团栏再按一次是取消选择；已经选中时不要再按，否则下一条命令没有目标。
-	if prototype_squad_slot != 0:
-		prototype_panel.squad_buttons[0].pressed.emit()
-	prototype_panel.order_buttons[1].pressed.emit()
-	var objective := Vector2(nodes[0].x, nodes[0].y)
+
+	# 中央：拿下后比赛必须继续，只加行动点上限。
 	board.focus_on(objective)
-	_uitest_click_map(objective)
-	if not await _wait_until(func(): return result_panel.visible and result_label.text == "胜利", 110.0):
-		push_error("[uitest] 地区目标易手没有完成结算")
+	var ordered: int = await _region_command_all(objective)
+	if ordered <= 0:
+		push_error("[uitest] 没有任何兵团收到中央进攻命令")
 		get_tree().quit(1)
 		return
-	print("[uitest] 构筑开局、出牌补牌、兵团栏指挥、个人据点淘汰、争夺关键据点及结算通过")
+	if not await _wait_until(func(): return _region_center_owner() == my_player or not match_active, 60.0):
+		push_error("[uitest] 中央据点未被拿下")
+		get_tree().quit(1)
+		return
+	if not match_active:
+		push_error("[uitest] 拿下中央后比赛提前结束（应继续争夺基地核心）")
+		get_tree().quit(1)
+		return
+	var captured_tick := int(snapshot.get("tick", 0))
+	await get_tree().create_timer(2.0).timeout
+	if not match_active or int(snapshot.get("tick", 0)) <= captured_tick:
+		push_error("[uitest] 中央易手后比赛没有继续推进")
+		get_tree().quit(1)
+		return
+	print("[uitest] 中央据点易手 tick=%d，比赛继续" % captured_tick)
+
+	# 加时：--region-seconds 30 时，正常阶段结束应出现 HUD 提示与 +50% 文案。
+	if region_normal_seconds > 60:
+		print("[uitest] 正常阶段 %d 秒，跳过加时提示检查（验收请用 --region-seconds 30）" % region_normal_seconds)
+	else:
+		if not await _wait_until(func(): return region_overtime and match_active, 60.0):
+			push_error("[uitest] 未进入加时或加时提示没有出现")
+			get_tree().quit(1)
+			return
+		if overtime_label == null or not overtime_label.text.contains("加时") or not overtime_label.text.contains("+50%"):
+			push_error("[uitest] HUD 未显示加时攻城 +50% 强化")
+			get_tree().quit(1)
+			return
+		print("[uitest] 加时 HUD：%s" % overtime_label.text)
+
+	# 依次打爆另外三家的基地核心；--no-ai 下不会有对手反击干扰。
+	var targets := []
+	for p in 4:
+		if p != my_player:
+			targets.append(p)
+	for p in targets:
+		if not match_active:
+			break
+		var target_point := base_of_player(p)
+		board.focus_on(target_point)
+		var count: int = await _region_command_all(target_point)
+		if count <= 0:
+			push_error("[uitest] 没有兵团收到攻击 %d 号基地核心的命令" % p)
+			get_tree().quit(1)
+			return
+		print("[uitest] %d 支兵团进攻 %d 号基地核心" % [count, p])
+		if not await _wait_until(func(): return not match_active or int(snapshot.bases[p]) == 0, 150.0):
+			push_error("[uitest] %d 号基地核心未在时限内被摧毁" % p)
+			get_tree().quit(1)
+			return
+		if match_active:
+			print("[uitest] %d 号基地核心已摧毁，比赛继续" % p)
+
+	if not await _wait_until(func(): return result_panel.visible, 20.0):
+		push_error("[uitest] 打爆最后基地核心后没有结算")
+		get_tree().quit(1)
+		return
+	if result_label.text != "胜利":
+		push_error("[uitest] 最后存活未判胜利：%s / %s" % [result_label.text, result_detail.text])
+		get_tree().quit(1)
+		return
+	if not result_detail.text.contains("最后存活") or not result_bases.text.contains("已摧毁"):
+		push_error("[uitest] 结算文案未体现最后存活/已摧毁：%s / %s" % [
+			result_detail.text, result_bases.text])
+		get_tree().quit(1)
+		return
+
+	# 再来一局：MatchStart 必须清掉加时提示，并把基地核心恢复到满血。
+	_on_direct_rematch()
+	var reset_ok: bool = await _wait_until(func():
+		return (match_active and not result_panel.visible and got_first_snapshot and
+			int(snapshot.get("tick", 999)) < 40 and not region_overtime), 15.0)
+	if not reset_ok:
+		push_error("[uitest] 再来一局后加时/比赛状态没有重置")
+		get_tree().quit(1)
+		return
+	for p in 4:
+		if int(snapshot.bases[p]) != int(base_max_hp[p]):
+			push_error("[uitest] 再来一局后 %d 号基地核心未回满血" % p)
+			get_tree().quit(1)
+			return
+	if overtime_label == null or overtime_label.text != "":
+		push_error("[uitest] 再来一局后加时 HUD 未清空")
+		get_tree().quit(1)
+		return
+	print("[uitest] 再来一局：基地核心回满血、加时提示已重置")
+	print("[uitest] 构筑、建塔、%d 支兵团指挥、中央续战、加时提示、基地核心淘汰及结算通过" % deployed)
 	get_tree().quit(0)
+
+
+func base_of_player(owner: int) -> Vector2:
+	var home := _region_home_node(owner)
+	if not home.is_empty():
+		return Vector2(home.x, home.y)
+	return board.bases[owner] if owner < board.bases.size() else Vector2(2400, 1600)
+
+
+func _region_home_node(owner: int) -> Dictionary:
+	for node in snapshot.get("nodes", []):
+		if int(node.kind) == SnapshotParser.HOME_OUTPOST_KIND and int(node.owner) == owner:
+			return node
+	return {}
+
+
+func _region_center_owner() -> int:
+	for node in snapshot.get("nodes", []):
+		if int(node.kind) == SnapshotParser.REGION_OBJECTIVE_KIND:
+			return int(node.owner)
+	return -1
+
+
+func _region_squad_handles() -> Array:
+	var handles := []
+	for squad in snapshot.get("prototype", {}).get("squads", {}).values():
+		if int(squad.owner) == my_player:
+			handles.append(int(squad.slot))
+	handles.sort()
+	return handles
+
+
+func _region_squad_count() -> int:
+	return _region_squad_handles().size()
+
+
+func _region_select_squad(handle: int) -> bool:
+	if prototype_squad_slot == handle:
+		return true
+	for button in prototype_panel.squad_buttons:
+		if not button.visible or int(button.get_meta("handle", -1)) != handle:
+			continue
+		button.pressed.emit()
+		return prototype_squad_slot == handle
+	return false
+
+
+func _region_command_all(target: Vector2) -> int:
+	var ordered := 0
+	for handle in _region_squad_handles():
+		if not _region_select_squad(handle):
+			push_warning("[uitest] 找不到兵团 %d 的指挥按钮" % handle)
+			continue
+		prototype_panel.order_buttons[0].pressed.emit()
+		await get_tree().process_frame
+		_uitest_click_map(target)
+		ordered += 1
+		await get_tree().process_frame
+	return ordered
+
+
+func _region_deploy_squads(max_squads: int, timeout: float) -> int:
+	var base: Vector2 = board.bases[my_player]
+	var started := Time.get_ticks_msec()
+	var deployed := 0
+	while deployed < max_squads and match_active and Time.get_ticks_msec() - started < int(timeout * 1000.0):
+		var slot := -1
+		var hand: Array = snapshot.get("hand", [])
+		for i in hand.size():
+			var card_id := int(hand[i])
+			if card_id < 0 or not cards.has(card_id) or i >= prototype_panel.card_buttons.size():
+				continue
+			if int(cards[card_id].get("kind", -1)) != 0:
+				continue
+			if prototype_panel.card_buttons[i].disabled:
+				continue
+			slot = i
+			break
+		if slot < 0:
+			await get_tree().create_timer(0.5).timeout
+			continue
+		var before := _region_squad_count()
+		prototype_panel.card_buttons[slot].pressed.emit()
+		await get_tree().process_frame
+		_uitest_click_map(base)
+		if await _wait_until(func(): return _region_squad_count() > before, 2.0):
+			deployed += 1
+			print("[uitest] 第 %d 支兵团部署成功" % _region_squad_count())
+		else:
+			print("[uitest] 兵团部署失败 slot=%d result=%d" % [slot, last_ack_result])
+			selected_slot = -1
+			board.set_placement(false, -1)
+			await get_tree().create_timer(0.5).timeout
+	return deployed
 
 
 func _run_prototype_uitest() -> void:
@@ -704,6 +893,15 @@ func _build_hud() -> void:
 	timer_label.add_theme_constant_override("outline_size", 7)
 	add_child(timer_label)
 	hud_nodes.append(timer_label)
+
+	overtime_label = _make_label("", 18, Color("#ffc46b"))
+	overtime_label.position = Vector2(1140, 62)
+	overtime_label.size = Vector2(440, 26)
+	overtime_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	overtime_label.add_theme_color_override("font_outline_color", Color("#111820"))
+	overtime_label.add_theme_constant_override("outline_size", 6)
+	add_child(overtime_label)
+	hud_nodes.append(overtime_label)
 
 	status_label = _make_label("", 17, Color(0.7, 0.78, 0.92))
 	status_label.position = Vector2(760, 826)
@@ -1422,6 +1620,15 @@ func _update_menu_preview() -> void:
 	if cards.is_empty():
 		menu_card_preview.text = ""
 		return
+	if region_mode:
+		menu_card_preview.text = ("%s · 地区争夺战\n\n"
+			+ "打爆其他阵营的基地核心即可淘汰，最后存活的一家获胜。\n"
+			+ "中央据点不会直接决定胜负，持有方只获得行动点上限 +1。\n"
+			+ "正常阶段结束后若仍有多家存活，进入最多 6 分钟加时；\n"
+			+ "加时内所有兵团对基地核心、塔和建筑伤害 +50%%。\n\n"
+			+ "备战 20 秒 · 行动点每 4 秒恢复 1 点") % ALLIANCE_NAMES[my_alliance]
+		menu_legend.text = "操作\n\n造兵营 / 前线塔 → 点己方控制区空地\n出兵团牌 → 点基地附近部署\n点兵团栏 → 再点地图指挥整队\n\n滚轮缩放 · 右键拖动 · ESC 暂停"
+		return
 	if prototype_mode:
 		menu_card_preview.text = "%s · 卡牌兵团原型\n\n打出兵团牌，再点同一张牌指挥整队。\n战术所解锁英雄、石墙和风暴。\n哨站扩展视野，临时盟友共享视野。\n\n备战 20 秒 · 资源每 4 秒恢复 1 点" % ALLIANCE_NAMES[my_alliance]
 		menu_legend.text = "操作\n\n造兵营 → 点基地附近的空地\n造前线塔 → 在金色塔位开工\n点法术 → 点地图施放\n\n滚轮缩放 · 右键拖动 · ESC 暂停"
@@ -1598,6 +1805,12 @@ func _on_message(cmd: int, payload: PackedByteArray) -> void:
 			placing_barracks = false
 			tower_build_mode = false
 			region_eliminated = false
+			region_normal_seconds = total_seconds if region_mode else 0
+			region_overtime = false
+			if overtime_label != null:
+				overtime_label.text = ""
+			if timer_label != null:
+				timer_label.add_theme_color_override("font_color", Color(0.95, 0.95, 1.0))
 			_set_prototype_support_kind(-1)
 			if prototype_mode:
 				snapshot = {}
@@ -1609,14 +1822,17 @@ func _on_message(cmd: int, payload: PackedByteArray) -> void:
 			status_label.text = "%s · 总部支援 %d 分后解锁" % [
 				ALLIANCE_NAMES[my_alliance], int(hq_unlock / 60)]
 			if region_mode:
-				status_label.text = "%s · 地区争夺战" % ALLIANCE_NAMES[my_alliance]
+				status_label.text = "%s · 地区争夺战 · 打爆基地核心" % ALLIANCE_NAMES[my_alliance]
 			_set_hud_visible(true)
 			if prototype_mode:
 				print("[client] 卡牌兵团原型开局：%d 秒" % total_seconds)
 			else:
 				print("[client] 开局：%d 秒，总部支援 %d 秒解锁" % [total_seconds, hq_unlock])
 			# 第一次玩的引导：不然不知道要先点手牌再点地图
-			_show_toast("点兵团牌部署，部署后再点同一张牌指挥整队" if prototype_mode else "点下方手牌 → 点地图放置")
+			if region_mode:
+				_show_toast("打爆敌方基地核心将其淘汰；中央据点只加行动点上限")
+			else:
+				_show_toast("点兵团牌部署，部署后再点同一张牌指挥整队" if prototype_mode else "点下方手牌 → 点地图放置")
 			if selftest_mode:
 				_run_selftest()
 		S2C_SNAPSHOT:
@@ -2030,13 +2246,13 @@ func _on_snapshot(payload: PackedByteArray) -> void:
 
 	snapshot = snap
 	board.set_snapshot(snap)
-	timer_label.text = "%d:%02d" % [snap["remaining"] / 60, snap["remaining"] % 60]
 	_sfx_build_completed(snap)
 	_refresh_player_hud(snap)
 	if prototype_mode:
 		if prototype_squad_slot >= 0 and not _prototype_squad_deployed(prototype_squad_slot):
 			_clear_prototype_squad_selection()
-		prototype_panel.refresh(snap, cards, my_player, selected_slot, prototype_squad_slot)
+		prototype_panel.refresh(snap, cards, my_player, selected_slot, prototype_squad_slot,
+			int(base_max_hp[my_player]) if my_player < base_max_hp.size() else 0)
 		var until_march := int(snap.prototype.opening_left)
 		opening_label.text = "备战剩 %d 秒 · 可部署及下令，倒计时后行军" % until_march if until_march > 0 else ""
 		if region_mode and not region_eliminated and int(snap.bases[my_player]) == 0:
@@ -2044,7 +2260,7 @@ func _on_snapshot(payload: PackedByteArray) -> void:
 			prototype_panel.hide()
 			_clear_prototype_squad_selection()
 			board.set_placement(false, -1)
-			hint_label.text = "个人据点失守 · 已淘汰 · 观战中"
+			hint_label.text = "基地核心被摧毁 · 已淘汰 · 观战中"
 			status_label.text = "观战中"
 			audio.play("defeat")
 	else:
@@ -2166,11 +2382,36 @@ func _refresh_player_hud(snap: Dictionary) -> void:
 			buildings, building_cap, towers, int(snap.get("tower_cap", 0))]
 
 	if timer_label != null:
-		var left := int(snap.get("remaining", 0))
-		timer_label.text = "%d:%02d" % [left / 60, left % 60]
+		_refresh_timer(snap)
 
 	_refresh_weather(snap)
 	_refresh_hq_button()
+
+
+# 地区战相位：正常阶段用 MatchStart 总时长；snapshot 的 remaining 是当前阶段倒计时。
+# 加时 = tick >= total_seconds × 20；只影响 --region 的显示，旧模式保持原样。
+func _refresh_timer(snap: Dictionary) -> void:
+	var left := int(snap.get("remaining", 0))
+	if region_mode and region_normal_seconds > 0:
+		var overtime := int(snap.get("tick", 0)) >= region_normal_seconds * 20
+		if overtime != region_overtime:
+			region_overtime = overtime
+			if overtime and match_active:
+				_show_toast("加时开始 · 兵团攻城伤害 +50%")
+		if overtime:
+			timer_label.text = "加时 %d:%02d" % [left / 60, left % 60]
+			timer_label.add_theme_color_override("font_color", Color("#ffb35c"))
+			if overtime_label != null:
+				overtime_label.text = "加时 · 攻城伤害 +50%（基地核心 / 塔 / 建筑）"
+		else:
+			timer_label.text = "%d:%02d" % [left / 60, left % 60]
+			timer_label.add_theme_color_override("font_color", Color(0.95, 0.95, 1.0))
+			if overtime_label != null:
+				overtime_label.text = ""
+		return
+	timer_label.text = "%d:%02d" % [left / 60, left % 60]
+	if overtime_label != null:
+		overtime_label.text = ""
 
 const WEATHER_NAMES := ["晴朗", "降雨", "浓雾", "风暴"]
 const WEATHER_EFFECT := ["无影响", "移速 -10%", "索敌 / 塔射程 -25%", "移速 -5%"]
@@ -2907,18 +3148,31 @@ func _on_match_over(payload: PackedByteArray) -> void:
 	if winner != 255:
 		headline = "胜利" if winner == my_player else "失败 · %s 获胜" % PLAYER_NAMES[winner]
 	if region_mode:
+		# 新规则只产生 BaseDestroyed(1) / TimeoutDraw(3)；中央据点和地方守军都不再是胜负条件。
 		match reason:
-			5: reason_text = "攻占地区关键据点"
-			6:
-				reason_text = "倒计时结束 · 守方保住地区关键据点"
+			1:
 				if winner == 255:
-					headline = "失败 · 地方联盟守住地区"
-			_: reason_text = "倒计时结束 · 地区关键据点无人控制"
+					headline = "平局"
+					reason_text = "同一轮伤害同时摧毁全部基地核心 · 同时全灭平局"
+				else:
+					reason_text = "击破最后敌对基地核心 · 最后存活获胜"
+			3:
+				headline = "平局"
+				reason_text = "加时到点 · 仍有多家基地核心存活 · 平局"
+			2:
+				reason_text = "加时到点 · 按基地核心剩余血量判定"
+			_:
+				reason_text = "地区战结束"
+				if winner == 255:
+					headline = "平局"
 
 	var parts := []
 	for p in 4:
 		if region_mode:
-			parts.append("%s %s" % [PLAYER_NAMES[p], "失守" if int(bases[p]) == 0 else "据点在手"])
+			var hp := int(bases[p])
+			var maximum := int(base_max_hp[p]) if p < base_max_hp.size() else hp
+			parts.append("%s %s" % [PLAYER_NAMES[p],
+				"存活 %d/%d" % [hp, maximum] if hp > 0 else "已摧毁"])
 		else:
 			parts.append("%s %d" % [PLAYER_NAMES[p], bases[p]])
 	result_label.text = headline

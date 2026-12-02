@@ -182,9 +182,12 @@ func sync_structures(snapshot: Dictionary, bases: Array, player: int) -> void:
 	var seen := {}
 	_cover.clear()
 	var hp: Array = snapshot.get("bases", [])
+	var region := bool(snapshot.get("region_battle", false))
 	for owner in mini(bases.size(), hp.size()):
-		if int(hp[owner]) > 0:
-			_structure(seen, "base/%d" % owner, "base", 0, owner, bases[owner])
+		var alive := int(hp[owner]) > 0
+		if alive or region:
+			# 地区战被摧毁的基地保留残骸，用中立色表示已失效。
+			_structure(seen, "base/%d" % owner, "base", 0, owner if alive else -1, bases[owner])
 	var building_index := 0
 	for building in snapshot.get("buildings", []):
 		var owner := int(building.owner)

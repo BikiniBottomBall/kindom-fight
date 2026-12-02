@@ -85,17 +85,78 @@ void play_prototype_turn(Sim& sim, int player) {
     if (self.prototype_talent == 0 && sim.prototype_tower_online(player)) {
         sim.upgrade(player, player % 2);
     }
-    const Point squad_target = region && sim.enemy_units_within(player, base.x, base.y, 350) > 0 ? base : kCenter;
+    // 地区战目标分配：中央只留必要的争抢兵力，其余去推进敌方基地；
+    // 守家也只回离基地最近的一支，避免"看到一支近家部队就把全军拉回"。
+    // 非地区战保持原来的固定 2 支中推。
+    Point squad_target = kCenter;
     if (region) {
-        // 地区战手牌是动态的：先按兵团句柄下令，再用牌种（不是槽位）找能出的卡。
         const auto squads = sim.prototype_squad_slots(player);
-        for (const int handle : squads) {
-            const Unit* squad = sim.prototype_squad(player, handle);
-            if (squad && (squad->order_x != squad_target.x || squad->order_y != squad_target.y)) {
-                sim.order_prototype_squad(player, handle, SquadOrder::Attack, squad_target.x, squad_target.y);
+        const bool holds_center = sim.nodes().front().owner == player;
+        const bool overtime = sim.in_overtime();
+
+        // 开局就有大联盟占着中央时，其余三家先集火中央持有者（它多 1 点行动点上限）；
+        // 中央本来是中立守军（--region-owner minor）时保持原来的"打最近基地"，避免三家挤同一条路。
+        Point push_target = kCenter;
+        bool has_push = false;
+        int victim = -1;
+        const int center_owner = sim.nodes().front().owner;
+        const bool focus_center_holder = sim.config().region_owner >= 0;
+        if (focus_center_holder && center_owner >= 0 && center_owner != player &&
+            !sim.eliminated(center_owner) && sim.hostile(player, center_owner)) {
+            victim = center_owner;
+        } else {
+            int best = 0x7FFFFFFF;
+            for (int opponent = 0; opponent < kPlayers; ++opponent) {
+                if (!sim.hostile(player, opponent) || sim.eliminated(opponent)) continue;
+                const Point enemy_base = sim.base_position(opponent);
+                const int dx = enemy_base.x - base.x;
+                const int dy = enemy_base.y - base.y;
+                const int distance = dx * dx + dy * dy;
+                if (distance < best) {
+                    best = distance;
+                    victim = opponent;
+                }
             }
         }
-        if (squads.size() < 2) {
+        if (victim >= 0) {
+            push_target = sim.base_position(victim);
+            has_push = true;
+        }
+
+        // 只把离基地最近的一支兵团叫回家；单独一支绕后单位不触发全军回防。
+        int defender = -1;
+        if (!squads.empty() && sim.enemy_units_within(player, base.x, base.y, 350) > 0) {
+            int closest = 0x7FFFFFFF;
+            for (const int handle : squads) {
+                const Unit* squad = sim.prototype_squad(player, handle);
+                if (!squad) continue;
+                const int dx = squad->x - base.x;
+                const int dy = squad->y - base.y;
+                const int distance = dx * dx + dy * dy;
+                if (distance < closest) {
+                    closest = distance;
+                    defender = handle;
+                }
+            }
+        }
+
+        // 正常阶段先把兵力攥成拳头抢中央；拿到中央（或进入加时）后整队压最近的敌方基地。
+        // 开局就由大联盟占着中央时，其余三家直接集火它，别让中央持有者白拿经济优势。
+        // 只有一支最近兵团被叫回家防守，其余不因单个绕后单位全体回撤。
+        const bool push_now = overtime || holds_center || focus_center_holder;
+        const Point group_target =
+            push_now ? (has_push ? push_target : kCenter) : kCenter;
+        for (const int handle : squads) {
+            const Unit* squad = sim.prototype_squad(player, handle);
+            if (!squad) continue;
+            const Point target = handle == defender ? base : group_target;
+            if (squad->order_x != target.x || squad->order_y != target.y) {
+                sim.order_prototype_squad(player, handle, SquadOrder::Attack, target.x, target.y);
+            }
+        }
+        // 地区战兵团便宜、中央/前线塔会抬行动点上限：允许同时维持 3 支，
+        // 比只留 2 支更容易在加时里持续拆核心。
+        if (squads.size() < 3) {
             bool played = false;
             for (int pass = 0; pass < 2 && !played; ++pass) {
                 for (int slot = 0; slot < static_cast<int>(self.region_hand.size()) && !played; ++slot) {
@@ -171,7 +232,9 @@ void play_prototype_turn(Sim& sim, int player) {
     const bool own_wall = std::any_of(sim.prototype_walls().begin(), sim.prototype_walls().end(),
         [player](const Barricade& wall) { return wall.owner == player; });
     const bool hold_point = sim.nodes().front().owner == player;
-    if (hold_point && has_tactics && !own_wall && sim.prototype_capacity(player) >= 2) {
+    // 地区战的墙只做家门口的防守工事；不要把墙修在"中央→敌方基地"的推进线上，
+    // 那会先把自己的攻城部队挡在墙后。原型模式的封路逻辑保持原样。
+    if (!region && hold_point && has_tactics && !own_wall && sim.prototype_capacity(player) >= 2) {
         if (sim.prototype_resource(player) < 2) return;
         for (int opponent = 0; opponent < kPlayers; ++opponent) {
             if (!sim.hostile(player, opponent) || sim.eliminated(opponent)) continue;
