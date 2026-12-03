@@ -116,7 +116,17 @@ static func parse_map(payload: PackedByteArray) -> Dictionary:
 		var r := int(site.get("r", -1))
 		if q < 0 or r < 0 or q >= cols or r >= rows:
 			return {"ok": false, "error": "site[%d] 位置越界：%d,%d" % [index, q, r]}
-		normalized_sites.append({"id": int(site.get("id", index)), "q": q, "r": r})
+		var size := str(site.get("size", "small"))
+		if size != "small" and size != "large":
+			return {"ok": false, "error": "site[%d] size 只能是 small/large，收到 %s" % [
+				index, size]}
+		var default_income := 2 if size == "large" else 1
+		var income := int(site.get("income", default_income))
+		if income != 1 and income != 2:
+			return {"ok": false, "error": "site[%d] income 只能是 1/2，收到 %d" % [
+				index, income]}
+		normalized_sites.append({"id": int(site.get("id", index)), "q": q, "r": r,
+			"size": size, "income": income})
 	var home_radius := int(data.get("home_radius", 0))
 	var site_radius := int(data.get("site_radius", 0))
 	if home_radius <= 0 or site_radius <= 0:
@@ -216,12 +226,17 @@ static func parse_snapshot(payload: PackedByteArray) -> Dictionary:
 		})
 	var normalized_sites := []
 	for site in data.get("sites", []):
+		var guards := int(site.get("guards_remaining", 0))
+		if guards < 0:
+			return {"ok": false, "error": "site[%d] guards_remaining 不能为负：%d" % [
+				int(site.get("id", 0)), guards]}
 		normalized_sites.append({
 			"id": int(site.get("id", 0)),
 			"owner": int(site.get("owner", -1)),
 			"capturer": int(site.get("capturer", -1)),
 			"progress": int(site.get("progress", 0)),
 			"contested": bool(site.get("contested", false)),
+			"guards_remaining": guards,
 		})
 	var normalized_rolls := []
 	for roll in data.get("rolls", []):

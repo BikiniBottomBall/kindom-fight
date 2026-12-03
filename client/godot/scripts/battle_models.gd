@@ -6,6 +6,8 @@ const STEEL := Color("#b0bdc3")
 const LIGHT := Color("#c9f7fd")
 const FACTIONS := [Color("#489dff"), Color("#ff665d"), Color("#5ee29a"), Color("#ffbe52")]
 const NEUTRAL := Color("#c1a1ee")
+const GUARD := Color("#d8d2c4")
+const GUARD_INDEX := 4
 
 var _models := {}
 var _builder: SurfaceTool
@@ -18,6 +20,8 @@ func _init() -> void:
 
 
 static func faction(owner: int) -> Color:
+	if owner == GUARD_INDEX:
+		return GUARD
 	return FACTIONS[owner] if owner >= 0 and owner < FACTIONS.size() else NEUTRAL
 
 
@@ -159,15 +163,35 @@ func _tower(kind: int, accent: Color) -> void:
 
 
 func _site(kind: int, accent: Color) -> void:
-	_cylinder(34, 31, 7, Vector3(0, 3.5, 0), ARMOR, 8)
-	_cylinder(25, 22, 5, Vector3(0, 9, 0), accent, 8)
-	if kind <= 2:
-		var tone := [Color("#dcb17a"), Color("#7be4d5"), Color("#f0cd72")][kind] as Color
-		for x in [-11, 0, 11]:
-			_cylinder(6, 0, 19 - abs(x) * 0.6, Vector3(x, 18, 0), tone, 4)
-	else:
-		_cylinder(15, 11, 24, Vector3(0, 23, 0), STEEL)
-		_cylinder(10, 0, 18, Vector3(0, 41, 0), accent.lightened(0.24), 4)
+	if kind == 1:
+		_large_site(accent)
+		return
+	# 小资源点：矮而宽的基座 + 三根短碑，45° 下是扁平的簇状轮廓。
+	_cylinder(30, 27, 5, Vector3(0, 2.5, 0), ARMOR, 8)
+	_cylinder(21, 18, 4, Vector3(0, 7, 0), accent.darkened(0.28), 6)
+	var heights: Array[float] = [12.0, 18.0, 10.0]
+	for index in 3:
+		var angle := PI * 0.5 + TAU * float(index) / 3.0
+		var height := heights[index]
+		var at := Vector3(cos(angle) * 12.0, 9.0 + height * 0.5, sin(angle) * 12.0)
+		_cylinder(5.4, 4.4, 2.0, at - Vector3(0, height * 0.5 - 1.0, 0), STEEL, 4)
+		_cylinder(4.0, 1.4, height, at, accent.lightened(0.18), 4)
+	_cylinder(3.2, 0.0, 7, Vector3(0, 18.5, 0), LIGHT, 4)
+
+
+# 大资源点：宽台基、四根立柱和一柄高塔冠，轮廓比小点高一倍以上。
+func _large_site(accent: Color) -> void:
+	_cylinder(43, 39, 5, Vector3(0, 2.5, 0), ARMOR, 8)
+	_cylinder(34, 29, 7, Vector3(0, 8.5, 0), ALLOY, 8)
+	for index in 4:
+		var angle := TAU * float(index) / 4.0 + PI * 0.25
+		var at := Vector3(cos(angle) * 23.0, 15.0, sin(angle) * 23.0)
+		_box(Vector3(7, 28, 7), at, STEEL, Vector3(0, -angle, 0))
+		_box(Vector3(8.5, 3, 8.5), at + Vector3(0, 15, 0), accent, Vector3(0, -angle, 0))
+	_cylinder(15, 11, 52, Vector3(0, 36, 0), ALLOY, 6)
+	_cylinder(12, 8, 24, Vector3(0, 74, 0), accent, 6)
+	_cylinder(18, 13, 3.4, Vector3(0, 88, 0), accent.lightened(0.25), 6)
+	_cylinder(6.5, 0.0, 14, Vector3(0, 96, 0), LIGHT, 4)
 
 
 func _tree() -> void:

@@ -116,6 +116,14 @@ TEST(HexMapJsonContract) {
     // 修正后的物理对称坐标：右翼近点 q=18。
     CHECK(contains(payload, "\"id\":1,\"q\":18,\"r\":6"));
     CHECK(contains(payload, "\"id\":3,\"q\":18,\"r\":12"));
+    // OMP 契约：Map.sites 的 size 为 small/large，income 为 1/2。
+    CHECK(count_occurrences(payload, "\"size\":\"small\"") == kHexSmallSiteCount);
+    CHECK(count_occurrences(payload, "\"size\":\"large\"") == kHexLargeSiteCount);
+    CHECK(count_occurrences(payload, "\"income\":1") == kHexSmallSiteCount);
+    CHECK(count_occurrences(payload, "\"income\":2") == kHexLargeSiteCount);
+    CHECK(contains(payload, "\"id\":0,\"q\":7,\"r\":6,\"size\":\"small\",\"income\":1"));
+    CHECK(contains(payload, "\"id\":4,\"q\":12,\"r\":3,\"size\":\"large\",\"income\":2"));
+    CHECK(contains(payload, "\"id\":8,\"q\":12,\"r\":9,\"size\":\"large\",\"income\":2"));
     CHECK(count_numbers_between(payload, "\"terrain\":[", "]") == kHexCols * kHexRows);
     CHECK(contains(payload, "\"bases\":[{\"owner\":0,\"q\":3,\"r\":3"));
     CHECK(contains(payload, "\"owner\":3,\"q\":21,\"r\":15"));
@@ -139,9 +147,23 @@ TEST(HexSnapshotJsonInitialAndOffTurn) {
     CHECK(contains(initial, "\"territory\":1"));
     CHECK(contains(initial, "\"passive_unlocked\":false"));
     CHECK(contains(initial, "\"evolution_unlocked\":false"));
-    CHECK(contains(initial, "\"units\":[]"));
     CHECK(contains(initial, "\"towers\":[]"));
-    CHECK(count_occurrences(initial, "\"id\":") == 9);  // 9 个资源点
+    // 初始快照包含 4 个小点 ×1 + 5 个大点 ×2 队中立守军，owner=-1。
+    // 注意：sites 段里的中立点 owner 也是 -1，必须只数 units 段。
+    const int guard_count = kHexSmallSiteCount + 2 * kHexLargeSiteCount;
+    const std::size_t units_begin = initial.find("\"units\":[");
+    const std::size_t units_end = initial.find("],\"towers\":");
+    CHECK(units_begin != std::string::npos && units_end != std::string::npos);
+    if (units_begin != std::string::npos && units_end != std::string::npos) {
+        const std::string units =
+            initial.substr(units_begin, units_end - units_begin);
+        CHECK(count_occurrences(units, "\"owner\":-1") == guard_count);
+    }
+    CHECK(count_occurrences(initial, "\"units\":[{\"id\":") == 1);
+    CHECK(contains(initial, "\"units\":[{\"id\":1,\"owner\":-1,\"card\":40"));
+    CHECK(count_occurrences(initial, "\"guards_remaining\":1") == kHexSmallSiteCount);
+    CHECK(count_occurrences(initial, "\"guards_remaining\":2") == kHexLargeSiteCount);
+    CHECK(count_occurrences(initial, "\"id\":") == 9 + guard_count);
     CHECK(count_occurrences(initial, "{") == count_occurrences(initial, "}"));
 
     advance_to(match, 0);

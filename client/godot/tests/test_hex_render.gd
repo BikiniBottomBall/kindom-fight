@@ -91,6 +91,44 @@ func _run() -> void:
 	print("[render] 证据截图 %s (err=%d) colors=%d green=%d red=%d adapter=%s" % [
 		shot, error, distinct.size(), green, red, adapter])
 	_ok(error == OK, "证据截图写入成功")
+
+	# 同一格的大资源点 + 中立守军：血条可见、守军不被据点高塔遮住。
+	var guard_cell := Vector2i(12, 9)
+	var guard_center: Vector2 = main.board.hex_center(guard_cell)
+	var guard_bar: Vector2 = main.board.world_to_screen(guard_center, 72.0)
+	if main.board.VIEW_RECT.has_point(guard_bar):
+		var bar_color := image.get_pixel(int(guard_bar.x - 20), int(guard_bar.y + 1))
+		_ok(bar_color.r8 > 180 and bar_color.g8 > 170 and bar_color.b8 > 150
+			and bar_color.r8 >= bar_color.b8,
+			"中立守军血条为骨色中性色：%s" % str(bar_color))
+	else:
+		_ok(false, "中立守军血条在棋盘视口内")
+	var neutral_body := 0
+	for dy in range(-14, 15, 2):
+		for dx in range(-14, 15, 2):
+			var point: Vector2 = main.board.world_to_screen(guard_center, 30.0) + Vector2(dx, dy)
+			if not main.board.VIEW_RECT.has_point(point):
+				continue
+			var body := image.get_pixel(int(point.x), int(point.y))
+			if body.r8 > 165 and body.g8 > 155 and body.b8 > 135:
+				neutral_body += 1
+	_ok(neutral_body > 5, "同格守军在中性色模型上可见，采样 %d" % neutral_body)
+
+	main.board.focus_cell(guard_cell.x, guard_cell.y)
+	for i in 6:
+		await process_frame
+	await RenderingServer.frame_post_draw
+	var zoom_image: Image = root.get_texture().get_image()
+	var zoom_shot := out_dir.path_join("hex-site-guard-evidence.png")
+	var zoom_error := zoom_image.save_png(zoom_shot)
+	print("[render] 大点+守军特写 %s (err=%d)" % [zoom_shot, zoom_error])
+	_ok(zoom_error == OK, "大点+守军特写写入成功")
+	var zoom_bar: Vector2 = main.board.world_to_screen(guard_center, 72.0)
+	if main.board.VIEW_RECT.has_point(zoom_bar):
+		var zoom_color := zoom_image.get_pixel(int(zoom_bar.x - 20), int(zoom_bar.y + 1))
+		_ok(zoom_color.r8 > 180 and zoom_color.g8 > 170 and zoom_color.b8 > 150
+			and zoom_color.r8 >= zoom_color.b8,
+			"特写下守军血条仍可见：%s" % str(zoom_color))
 	print("\n%d 通过 / %d 失败" % [_passed, _failed])
 	main.free()
 	quit(1 if _failed > 0 else 0)

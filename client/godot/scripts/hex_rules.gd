@@ -59,6 +59,10 @@ const BRANCHES := [
 const NEIGHBORS := [Vector2i(1, 0), Vector2i(1, -1), Vector2i(0, -1),
 	Vector2i(-1, 0), Vector2i(-1, 1), Vector2i(0, 1)]
 
+const NEUTRAL_COLOR := Color("#c1a1ee")
+const GUARD_COLOR := Color("#d8d2c4")
+const SITE_RADIUS_PX := 0.92
+
 
 # ---------------------------------------------------------------- 座次/卡牌
 
@@ -68,6 +72,48 @@ static func faction_name(owner: int) -> String:
 
 static func faction_cap(owner: int) -> String:
 	return FACTION_CAPS[owner] if owner >= 0 and owner < FACTION_CAPS.size() else "中立"
+
+
+static func is_neutral_owner(owner: int) -> bool:
+	return owner < 0
+
+
+## 中立守军使用骨质中性色；中立据点仍用淡紫，两者不会混在一起。
+static func unit_color(map_data: Dictionary, owner: int) -> Color:
+	return GUARD_COLOR if is_neutral_owner(owner) else seat_color(map_data, owner)
+
+
+## Map.sites 旧协议没有 size/income：缺省按小点 +1 解释。
+static func site_size(map_site: Dictionary) -> String:
+	return "large" if str(map_site.get("size", "small")) == "large" else "small"
+
+
+static func site_size_label(map_site: Dictionary) -> String:
+	return "大点" if site_size(map_site) == "large" else "小点"
+
+
+static func site_income(map_site: Dictionary) -> int:
+	var fallback := 2 if site_size(map_site) == "large" else 1
+	return clampi(int(map_site.get("income", fallback)), 1, 2)
+
+
+## 棋盘标签：小/大、收入、剩余守军。旧快照没有 guards_remaining 时按 0。
+static func site_badge(map_site: Dictionary, state: Dictionary) -> String:
+	return "S%d %s +%d · 守 %d" % [
+		int(map_site.get("id", 0)), "大" if site_size(map_site) == "large" else "小",
+		site_income(map_site), int(state.get("guards_remaining", 0))]
+
+
+static func site_guards(state: Dictionary) -> int:
+	return maxi(0, int(state.get("guards_remaining", 0)))
+
+
+## Snapshot.sites 里按 id 找状态；旧快照缺该点/整段时返回空字典。
+static func site_state(snap: Dictionary, site_id: int) -> Dictionary:
+	for site in snap.get("sites", []):
+		if int(site.id) == site_id:
+			return site
+	return {}
 
 
 static func faction_color(color_id: int) -> Color:

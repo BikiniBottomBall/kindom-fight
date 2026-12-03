@@ -43,9 +43,30 @@ constexpr std::array<std::array<int, 2>, kHexPlayers> kCoreOffsets{{
 }};
 
 // 物理对称：奇数行右移半格，镜像轴 x=12.5 → 7 的镜像为 18。
+// 前四个是靠近各家基地的角位据点（小点）；后五个是中央/边中大点。
 constexpr std::array<std::array<int, 2>, 9> kSiteOffsets{{
     {7, 6}, {18, 6}, {7, 12}, {18, 12}, {12, 3}, {12, 15}, {3, 9}, {21, 9}, {12, 9},
 }};
+
+// 大点的弓兵守军放在中心旁边。规则：取离地图中心最近的可通行邻居，
+// 平手按行优先，保证左右/上下大点镜像后站位同样偏向地图中央，对近邻基地公平。
+[[nodiscard]] Axial guard_archer_position(const HexMap& map, Axial center) {
+    const Axial map_center = offset_to_axial(kHexCols / 2, kHexRows / 2);
+    Axial best = center;
+    int best_distance = INT_MAX;
+    bool found = false;
+    for (const Axial neighbor : hex_neighbors(center)) {
+        if (!map.passable(neighbor)) continue;
+        const int distance = hex_distance(neighbor, map_center);
+        if (!found || distance < best_distance ||
+            (distance == best_distance && offset_less(neighbor, best))) {
+            best = neighbor;
+            best_distance = distance;
+            found = true;
+        }
+    }
+    return found ? best : center;
+}
 
 }  // namespace
 
@@ -257,6 +278,10 @@ void HexMatch::reset() {
         site.id = i;
         site.center = offset_to_axial(kSiteOffsets[static_cast<std::size_t>(i)][0],
                                      kSiteOffsets[static_cast<std::size_t>(i)][1]);
+        // 契约：四个角位小点 + 五个大点。income 随规模固定为 1 / 2。
+        site.size = i < kHexSmallSiteCount ? SiteSize::Small : SiteSize::Large;
+        site.income = site.size == SiteSize::Small ? kHexSmallSiteIncome
+                                                   : kHexLargeSiteIncome;
         sites_[static_cast<std::size_t>(i)] = site;
     }
     squads_.clear();
@@ -319,6 +344,9 @@ bool HexMatch::start(const HexConfig& config,
         player.eliminated = false;
         players_[static_cast<std::size_t>(seat)] = player;
     }
+
+    // 真正开局才放中立守军：reset()/空闲状态没有守军，重开也不残留。
+    spawn_site_guards();
 
     const InitiativeResult initiative = roll_initiative(config.seed);
     order_ = initiative.order;
@@ -408,6 +436,8 @@ const HexSquad* HexMatch::squad_by_id(int seat, std::uint16_t id) const {
 }
 
 int HexMatch::squad_index(int seat, std::uint16_t id) const {
+    // seat = -1 只用于内部查询中立守军；公共入口绝不把 -1 当玩家下标。
+    if (seat < -1 || seat >= kHexPlayers) return -1;
     for (std::size_t i = 0; i < squads_.size(); ++i) {
         if (squads_[i].id == id && squads_[i].owner == seat) return static_cast<int>(i);
     }
@@ -463,6 +493,15 @@ int HexMatch::site_index_at(Axial cell) const {
 int HexMatch::site_owner(int site_id) const {
     if (site_id < 0 || site_id >= 9) return -1;
     return sites_[static_cast<std::size_t>(site_id)].owner;
+}
+
+int HexMatch::guards_remaining(int site_id) const {
+    if (site_id < 0 || site_id >= 9) return 0;
+    int count = 0;
+    for (const HexSquad& squad : squads_) {
+        if (squad.owner == -1 && squad.guard_site == site_id && squad.hp > 0) ++count;
+    }
+    return count;
 }
 
 std::vector<Axial> HexMatch::home_cells(int seat) const {
@@ -802,6 +841,8 @@ PlayResult HexMatch::end_turn(int seat) {
     const PlayResult common = validate_common(seat);
     if (common != PlayResult::Ok) return common;
     fire_towers(seat);
+    // 当前玩家回合结束：中立守军各攻击一次自己区域内的当前玩家部队。
+    fire_guards(seat);
     start_capture_attempts(seat);
     mark_contested();
     advance_turn();
@@ -835,9 +876,15 @@ void HexMatch::apply_income(int seat) {
     HexPlayer& player_state = players_[static_cast<std::size_t>(seat)];
     if (player_state.eliminated) return;
     if (player_state.turns_taken > 0) {
-        const int held = owned_site_count(seat);
-        player_state.wallet += kHexHomeTerritory + held;
-        player_state.earned += held;
+        // 口径与 HUD「累计获得」一致：钱包 = 家园 1 + 据点收入之和（小点 1 /
+        // 大点 2）；earned = 同一笔据点收入之和（不含家园）。领地仍按实占
+        // 据点数，被动/进化的原阈值不变，不另设“据点回合数”计数。
+        int site_income = 0;
+        for (const HexSite& site : sites_) {
+            if (site.owner == seat) site_income += site.income;
+        }
+        player_state.wallet += kHexHomeTerritory + site_income;
+        player_state.earned += site_income;
     }
     ++player_state.turns_taken;
 }
@@ -845,6 +892,14 @@ void HexMatch::apply_income(int seat) {
 void HexMatch::run_capture_checks(int seat) {
     for (HexSite& site : sites_) {
         if (site.owner == seat) continue;
+        // 守军存活时区域受保护：既不能开始，也不能完成占领进度。
+        if (site_guarded(site.id)) {
+            if (site.capturer == seat) {
+                site.capturer = -1;
+                site.progress = 0;
+            }
+            continue;
+        }
         if (site.capturer != seat) continue;
         if (!squad_present(site.id, seat)) {
             site.capturer = -1;
@@ -874,6 +929,14 @@ void HexMatch::start_capture_attempts(int seat) {
             }
             continue;
         }
+        // 受守军保护的区域不得开始占领；残留尝试当场清除。
+        if (site_guarded(site.id)) {
+            if (site.capturer == seat) {
+                site.capturer = -1;
+                site.progress = 0;
+            }
+            continue;
+        }
         const bool present = squad_present(site.id, seat);
         const bool hostile = hostile_present(site.id, seat);
         if (present && !hostile) {
@@ -887,6 +950,83 @@ void HexMatch::start_capture_attempts(int seat) {
             site.progress = 0;
         }
         // present && hostile：暂停；!present 且 capturer 不是自己：留给对方自己的检查。
+    }
+}
+
+void HexMatch::spawn_site_guards() {
+    // 长矛 / 弓兵守军只在占用牌、数值和站位上不同，其余初始化完全一致。
+    // 所有大点都额外配一名弓兵；ID 仍按“长矛 -> 弓兵、资源点顺序”递增。
+    const auto spawn_guard = [this](int site_id, Axial pos, int card, int hp, int damage,
+                                    int range) {
+        HexSquad guard;
+        guard.id = next_squad_id_++;
+        guard.owner = -1;
+        guard.card = card;
+        guard.form = 0;
+        guard.pos = pos;
+        guard.hp = hp;
+        guard.max_hp = hp;
+        guard.damage = damage;
+        guard.range = range;
+        guard.shots = 1;
+        guard.ap = 0;
+        guard.max_ap = 0;
+        guard.ready = true;
+        guard.can_attack = true;
+        guard.guard_site = site_id;
+        squads_.push_back(guard);
+    };
+
+    for (const HexSite& site : sites_) {
+        spawn_guard(site.id, site.center, kHexCardSpear, kHexSpearHp, kHexSpearDamage,
+                    kHexSpearRange);
+        if (site.size != SiteSize::Large) continue;
+        const Axial archer_pos = guard_archer_position(map_, site.center);
+        if (archer_pos == site.center || !map_.passable(archer_pos) ||
+            cell_occupied(archer_pos)) {
+            continue;  // 默认地图不会走到这里；保持守军绝不重叠。
+        }
+        spawn_guard(site.id, archer_pos, kHexCardArcher, kHexArcherHp, kHexArcherDamage,
+                    kHexArcherRange);
+    }
+}
+
+void HexMatch::fire_guards(int seat) {
+    if (seat < 0 || seat >= kHexPlayers) return;
+    std::vector<std::uint16_t> guard_ids;
+    for (const HexSquad& squad : squads_) {
+        if (squad.owner == -1 && squad.guard_site >= 0 && squad.hp > 0) {
+            guard_ids.push_back(squad.id);
+        }
+    }
+    std::sort(guard_ids.begin(), guard_ids.end());
+
+    for (const std::uint16_t guard_id : guard_ids) {
+        const int guard_index = squad_index(-1, guard_id);
+        if (guard_index < 0) continue;
+        const HexSquad guard = squads_[static_cast<std::size_t>(guard_index)];
+        if (guard.guard_site < 0 || guard.guard_site >= 9) continue;
+
+        int best = -1;
+        int best_distance = INT_MAX;
+        std::uint16_t best_id = 0;
+        for (std::size_t i = 0; i < squads_.size(); ++i) {
+            const HexSquad& squad = squads_[i];
+            if (squad.owner != seat || squad.hp <= 0) continue;
+            // 只打站在该守军所属资源点区域内的当前玩家部队。
+            if (!in_site_region(guard.guard_site, squad.pos)) continue;
+            const int distance = hex_distance(guard.pos, squad.pos);
+            if (distance > guard.range) continue;
+            if (distance < best_distance ||
+                (distance == best_distance && squad.id < best_id)) {
+                best = static_cast<int>(i);
+                best_distance = distance;
+                best_id = squad.id;
+            }
+        }
+        if (best < 0) continue;
+        // 守军各至多攻击一次；伤害走普通兵团路径（可能触发阵亡与牌堆回收）。
+        damage_squad(static_cast<std::size_t>(best), guard.damage);
     }
 }
 
@@ -1016,6 +1156,8 @@ void HexMatch::remove_squad_at(std::size_t index) {
     if (index >= squads_.size()) return;
     const HexSquad squad = squads_[index];
     squads_.erase(squads_.begin() + static_cast<std::ptrdiff_t>(index));
+    // 中立守军没有手牌/牌堆，owner=-1 绝不能拿去做 players_ 下标。
+    if (squad.owner < 0 || squad.owner >= kHexPlayers) return;
     HexPlayer& owner = players_[static_cast<std::size_t>(squad.owner)];
     if (owner.eliminated) return;
     owner.deck.push_back(squad.card);  // 原始身份回牌堆队尾
@@ -1243,7 +1385,8 @@ std::string HexMatch::debug_signature() const {
             std::to_string(squad.card) + ":" + std::to_string(squad.form) + ":" +
             std::to_string(squad.pos.q) + "," + std::to_string(squad.pos.r) + ":" +
             std::to_string(squad.hp) + ":" + std::to_string(squad.ap) + ":" +
-            std::to_string(squad.ready ? 1 : 0) + std::to_string(squad.can_attack ? 1 : 0));
+            std::to_string(squad.ready ? 1 : 0) + std::to_string(squad.can_attack ? 1 : 0) +
+            ":" + std::to_string(squad.guard_site));
     }
     for (const HexTower& tower : towers_) {
         add(";t" + std::to_string(tower.id) + "=" + std::to_string(tower.owner) + ":" +
@@ -1253,7 +1396,9 @@ std::string HexMatch::debug_signature() const {
     for (const HexSite& site : sites_) {
         add(";c" + std::to_string(site.id) + "=" + std::to_string(site.owner) + ":" +
             std::to_string(site.capturer) + ":" + std::to_string(site.progress) + ":" +
-            std::to_string(site.contested ? 1 : 0));
+            std::to_string(site.contested ? 1 : 0) + ":" +
+            std::to_string(site.size == SiteSize::Small ? 1 : 2) + ":" +
+            std::to_string(site.income) + ":" + std::to_string(guards_remaining(site.id)));
     }
     return out;
 }

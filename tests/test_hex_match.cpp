@@ -7,6 +7,7 @@
 //   · 最后存活、加时平局、全 AI 快速对局。
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -21,7 +22,7 @@ using kingdom_fight::rts::AiLevel;
 using kingdom_fight::rts::PlayResult;
 using namespace kingdom_fight::rts::hex;
 
-constexpr int kSiteCaptureTest = 4;  // 中央偏左的资源点，到两个核心等距
+constexpr int kSiteCaptureTest = 4;  // 顶部中央大点，到两个顶部核心等距
 
 HexMatch make_match(std::array<int, kHexPlayers> core_hp = {1800, 1800, 1800, 1800},
                     std::uint32_t seed = 20261203u, int normal_rounds = 16,
@@ -113,10 +114,6 @@ bool move_toward(HexMatch& match, int owner, std::uint16_t id, Axial target) {
            PlayResult::Ok;
 }
 
-bool in_region(const HexMatch& match, int site_id, const HexSquad* squad) {
-    return squad != nullptr && match.in_site_region(site_id, squad->pos);
-}
-
 Axial free_region_cell(const HexMatch& match, int site_id) {
     for (const Axial cell : hex_range(match.sites()[static_cast<std::size_t>(site_id)].center,
                                       kHexSiteRadius)) {
@@ -133,6 +130,149 @@ std::vector<HexReach> reachable(const HexMap& map, Axial start, int max_cost,
 int index_of(Axial cell) {
     const auto offset = axial_to_offset(cell);
     return offset[1] * kHexCols + offset[0];
+}
+
+std::vector<const HexSquad*> site_guards(const HexMatch& match, int site_id) {
+    std::vector<const HexSquad*> out;
+    for (const HexSquad& squad : match.squads()) {
+        if (squad.owner == -1 && squad.guard_site == site_id && squad.hp > 0) {
+            out.push_back(&squad);
+        }
+    }
+    return out;
+}
+
+const HexSquad* nearest_guard(const HexMatch& match, int site_id, Axial from) {
+    const HexSquad* best = nullptr;
+    int best_distance = INT_MAX;
+    for (const HexSquad* guard : site_guards(match, site_id)) {
+        const int distance = hex_distance(from, guard->pos);
+        if (best == nullptr || distance < best_distance ||
+            (distance == best_distance && guard->id < best->id)) {
+            best = guard;
+            best_distance = distance;
+        }
+    }
+    return best;
+}
+
+bool attack_guard_in_range(HexMatch& match, int seat, std::uint16_t id, int site_id) {
+    const HexSquad* squad = match.squad_by_id(seat, id);
+    if (squad == nullptr || !squad->can_attack) return false;
+    for (const Axial cell : match.targets_for(*squad)) {
+        for (const HexSquad* guard : site_guards(match, site_id)) {
+            if (guard->pos != cell) continue;
+            return match.attack(seat, id, cell) == PlayResult::Ok;
+        }
+    }
+    return false;
+}
+
+// 把 seat 的兵团推到 site 的守军身边/区域内并清掉守军：
+// 每回合优先攻击射程内的守军，否则朝最近守军移动；守军清空后留在区域等占领。
+// 调用返回时对局停在 seat 的回合；不保证已有占领进度。
+bool clear_site_guards(HexMatch& match, int seat, int site_id, int max_turns = 48) {
+    const Axial center = match.sites()[static_cast<std::size_t>(site_id)].center;
+    for (int turn = 0; turn < max_turns; ++turn) {
+        advance_to(match, seat);
+        if (match.finished()) return false;
+        if (match.guards_remaining(site_id) == 0) return true;
+
+        int own_count = 0;
+        for (const HexSquad& squad : match.squads()) {
+            if (squad.owner == seat && squad.hp > 0) ++own_count;
+        }
+        if (own_count < 4) {
+            // 长矛优先，缺牌/钱时退回弓兵；就近空位由 deploy_near 选。
+            (void)(deploy_near(match, seat, center, kHexCardSpear) ||
+                   deploy_near(match, seat, center, kHexCardArcher));
+        }
+
+        std::vector<std::uint16_t> ids;
+        for (const HexSquad& squad : match.squads()) {
+            if (squad.owner == seat && squad.hp > 0) ids.push_back(squad.id);
+        }
+        for (const std::uint16_t id : ids) {
+            if (attack_guard_in_range(match, seat, id, site_id)) continue;
+            const HexSquad* squad = match.squad_by_id(seat, id);
+            if (squad == nullptr) continue;
+            Axial goal = center;
+            const HexSquad* guard = nearest_guard(match, site_id, squad->pos);
+            if (guard != nullptr) {
+                goal = guard->pos;
+            } else if (match.in_site_region(site_id, squad->pos)) {
+                continue;  // 守军已清空：留在区域等两次占领检查
+            }
+            (void)move_toward(match, seat, id, goal);
+        }
+        if (match.end_turn(seat) != PlayResult::Ok) return false;
+    }
+    return match.guards_remaining(site_id) == 0;
+}
+
+bool capture_site(HexMatch& match, int seat, int site_id, int max_turns = 64) {
+    if (!clear_site_guards(match, seat, site_id, max_turns)) return false;
+    const Axial center = match.sites()[static_cast<std::size_t>(site_id)].center;
+    for (int turn = 0; turn < max_turns; ++turn) {
+        advance_to(match, seat);
+        if (match.finished()) return false;
+        if (match.sites()[static_cast<std::size_t>(site_id)].owner == seat) return true;
+        std::vector<std::uint16_t> ids;
+        for (const HexSquad& squad : match.squads()) {
+            if (squad.owner == seat && squad.hp > 0) ids.push_back(squad.id);
+        }
+        for (const std::uint16_t id : ids) {
+            const HexSquad* squad = match.squad_by_id(seat, id);
+            if (squad == nullptr) continue;
+            if (match.in_site_region(site_id, squad->pos)) continue;
+            (void)move_toward(match, seat, id, center);
+        }
+        if (match.end_turn(seat) != PlayResult::Ok) return false;
+    }
+    return match.sites()[static_cast<std::size_t>(site_id)].owner == seat;
+}
+
+// 绕开所有资源点区域移动（用于验证与守军无关的旧行为）。
+bool move_toward_safe(HexMatch& match, int seat, std::uint16_t id, Axial target) {
+    const HexSquad* squad = match.squad_by_id(seat, id);
+    if (squad == nullptr || !squad->ready || squad->ap <= 0) return false;
+    std::vector<std::uint8_t> blocked(static_cast<std::size_t>(kHexCols * kHexRows), 0);
+    for (int other = 0; other < kHexPlayers; ++other) {
+        const HexPlayer& player = match.player(other);
+        if (player.eliminated || player.hp <= 0) continue;
+        blocked[static_cast<std::size_t>(index_of(player.core))] = 1;
+    }
+    for (const HexSquad& other : match.squads()) {
+        if (other.hp > 0) blocked[static_cast<std::size_t>(index_of(other.pos))] = 1;
+    }
+    for (const HexTower& tower : match.towers()) {
+        if (tower.hp > 0) blocked[static_cast<std::size_t>(index_of(tower.pos))] = 1;
+    }
+    for (const HexSite& site : match.sites()) {
+        for (const Axial cell : hex_range(site.center, kHexSiteRadius)) {
+            blocked[static_cast<std::size_t>(index_of(cell))] = 1;
+        }
+    }
+    const std::vector<HexReach> reaches = hex_bfs(match.map(), squad->pos, squad->ap, blocked);
+    const int current = hex_distance(squad->pos, target);
+    bool found = false;
+    Axial best{};
+    int best_distance = current;
+    int best_cost = -1;
+    for (const HexReach& reach : reaches) {
+        if (reach.cost == 0) continue;
+        const int distance = hex_distance(reach.cell, target);
+        if (distance > best_distance) continue;
+        if (!found || distance < best_distance ||
+            (distance == best_distance && reach.cost > best_cost)) {
+            found = true;
+            best_distance = distance;
+            best = reach.cell;
+            best_cost = reach.cost;
+        }
+    }
+    if (!found) return false;
+    return match.move_squad(seat, id, best) == PlayResult::Ok;
 }
 
 }  // namespace
@@ -290,14 +430,16 @@ TEST(HexDeployDelayedActivationAndIndependentAp) {
     CHECK(deploy_near(match, 0, site, kHexCardSpear));
     CHECK(deploy_near(match, 0, site, kHexCardSpear));
     CHECK(match.player(0).wallet == 0);
-    CHECK(match.squads().size() == 2);
+    int own_squads = 0;
     for (const HexSquad& squad : match.squads()) {
-        CHECK(squad.owner == 0);
+        if (squad.owner != 0) continue;
+        ++own_squads;
         CHECK(!squad.ready);
         CHECK(!squad.can_attack);
         CHECK(squad.ap == 0);
         CHECK(match.moves_for(squad).empty());
     }
+    CHECK(own_squads == 2);
 
     end_active(match);  // 交给 seat 1
     advance_to(match, 0);  // 转到下一轮 seat 0
@@ -401,151 +543,448 @@ TEST(HexOneAttackPerTurnAndCoreDamage) {
     CHECK(false);
 }
 
-// ---- 占领 / 争夺 / 易主 ----------------------------------------------------
+// ---- 大小资源点与中立守军 --------------------------------------------------
 
-TEST(HexCaptureContestedAndOwnershipTransfer) {
-    HexMatch match = make_match({1800, 1800, 0, 0}, 909u, 32, 8);
-    const Axial center = match.sites()[kSiteCaptureTest].center;
-    const Axial wait = offset_to_axial(12, 5);  // 距中心 2 格：区域外
+TEST(HexInitialNeutralGuards) {
+    // 空闲状态（未 start）不应残留守军。
+    HexMatch idle;
+    CHECK(!idle.started());
+    CHECK(idle.squads().empty());
+
+    HexMatch match = make_match({1800, 1800, 1800, 1800}, 7001u);
+    CHECK(match.started());
+    int small_sites = 0;
+    int large_sites = 0;
+    for (const HexSite& site : match.sites()) {
+        const bool small = site.id < kHexSmallSiteCount;
+        CHECK(site.size == (small ? SiteSize::Small : SiteSize::Large));
+        CHECK(site.income == (small ? kHexSmallSiteIncome : kHexLargeSiteIncome));
+        CHECK(match.site_guarded(site.id));
+        CHECK(match.guards_remaining(site.id) == (small ? 1 : 2));
+        if (small) {
+            ++small_sites;
+        } else {
+            ++large_sites;
+        }
+    }
+    CHECK(small_sites == kHexSmallSiteCount);
+    CHECK(large_sites == kHexLargeSiteCount);
+
+    std::vector<Axial> occupied;
+    std::vector<std::uint16_t> guard_ids;
+    int guards = 0;
+    for (const HexSquad& squad : match.squads()) {
+        if (squad.owner != -1) continue;
+        ++guards;
+        CHECK(squad.guard_site >= 0 && squad.guard_site < 9);
+        CHECK(match.map().passable(squad.pos));
+        CHECK(std::find(occupied.begin(), occupied.end(), squad.pos) == occupied.end());
+        occupied.push_back(squad.pos);
+        CHECK(std::find(guard_ids.begin(), guard_ids.end(), squad.id) == guard_ids.end());
+        guard_ids.push_back(squad.id);
+        CHECK(squad.ap == 0);
+        CHECK(squad.max_ap == 0);
+        const HexSite& site = match.sites()[static_cast<std::size_t>(squad.guard_site)];
+        if (squad.card == kHexCardSpear) {
+            CHECK(squad.pos == site.center);
+            CHECK(squad.hp == kHexSpearHp);
+            CHECK(squad.damage == kHexSpearDamage);
+            CHECK(squad.range == kHexSpearRange);
+        } else {
+            CHECK(squad.card == kHexCardArcher);
+            CHECK(hex_distance(squad.pos, site.center) == 1);
+            CHECK(squad.hp == kHexArcherHp);
+            CHECK(squad.damage == kHexArcherDamage);
+            CHECK(squad.range == kHexArcherRange);
+        }
+    }
+    CHECK(guards == kHexSmallSiteCount + 2 * kHexLargeSiteCount);
+
+    // 部署 ID 必须继续用同一个计数器，不能和守军 ID 冲突。
+    advance_to(match, 0);
+    CHECK(deploy_near(match, 0, match.sites()[0].center, kHexCardSpear));
+    bool deployed = false;
+    for (const HexSquad& squad : match.squads()) {
+        if (squad.owner != 0) continue;
+        deployed = true;
+        CHECK(std::find(guard_ids.begin(), guard_ids.end(), squad.id) == guard_ids.end());
+    }
+    CHECK(deployed);
+
+    // 固定站位：整个轮转周期后守军位置不变。
+    std::vector<Axial> before;
+    for (const HexSquad& squad : match.squads()) {
+        if (squad.owner == -1) before.push_back(squad.pos);
+    }
+    for (int turn = 0; turn < kHexPlayers && !match.finished(); ++turn) end_active(match);
+    std::vector<Axial> after;
+    for (const HexSquad& squad : match.squads()) {
+        if (squad.owner == -1) after.push_back(squad.pos);
+    }
+    CHECK(before == after);
+}
+
+TEST(HexGuardRegionBlocksCaptureUntilCleared) {
+    HexMatch match = make_match({1800, 1800, 0, 0}, 9191u, 40, 8);
+    const int site_id = 0;  // 小点：中心一队长矛
+    const Axial center = match.sites()[site_id].center;
 
     advance_to(match, 0);
     CHECK(deploy_near(match, 0, center, kHexCardSpear));
-    const std::uint16_t attacker = first_id(match, 0);
-    end_active(match);
-    advance_to(match, 1);
-    CHECK(deploy_near(match, 1, center, kHexCardSpear));
-    const std::uint16_t defender = first_id(match, 1);
-    end_active(match);
+    CHECK(deploy_near(match, 0, center, kHexCardSpear));
+    std::vector<std::uint16_t> ids;
+    for (const HexSquad& squad : match.squads()) {
+        if (squad.owner == 0 && squad.hp > 0) ids.push_back(squad.id);
+    }
+    CHECK(ids.size() == 2);
+    end_active(match);  // 部署当回合没有 AP，下一自己回合再推进
 
-    // seat 0 进入资源点区域；seat 1 留在家里（只结束回合）。
-    for (int guard = 0; guard < 8; ++guard) {
+    // 推进到区域里。守军占着中心，最远只能停在中心邻格。
+    for (int turn = 0; turn < 8; ++turn) {
         advance_to(match, 0);
-        const HexSquad* squad = match.squad_by_id(0, attacker);
+        for (const std::uint16_t id : ids) {
+            const HexSquad* squad = match.squad_by_id(0, id);
+            CHECK(squad != nullptr);
+            if (squad == nullptr) return;
+            if (!match.in_site_region(site_id, squad->pos)) {
+                CHECK(move_toward(match, 0, id, center));
+            }
+        }
+        bool all_inside = true;
+        for (const std::uint16_t id : ids) {
+            const HexSquad* squad = match.squad_by_id(0, id);
+            if (squad == nullptr || !match.in_site_region(site_id, squad->pos)) {
+                all_inside = false;
+            }
+        }
+        end_active(match);  // 结束回合：守军只在此刻出手
+        if (all_inside) break;
+    }
+
+    advance_to(match, 0);
+    int hp_before = 0;
+    for (const std::uint16_t id : ids) {
+        const HexSquad* squad = match.squad_by_id(0, id);
         CHECK(squad != nullptr);
-        if (squad != nullptr && match.in_site_region(kSiteCaptureTest, squad->pos)) break;
-        CHECK(move_toward(match, 0, attacker, center));
-        end_active(match);
-        advance_to(match, 1);
-        end_active(match);
+        if (squad == nullptr) return;
+        CHECK(match.in_site_region(site_id, squad->pos));
+        hp_before += squad->hp;
     }
-    CHECK(in_region(match, kSiteCaptureTest, match.squad_by_id(0, attacker)));
-    CHECK(match.sites()[kSiteCaptureTest].capturer == 0);
-    CHECK(!in_region(match, kSiteCaptureTest, match.squad_by_id(1, defender)));
+    CHECK(match.end_turn(0) == PlayResult::Ok);
+    int hp_after = 0;
+    for (const std::uint16_t id : ids) {
+        const HexSquad* squad = match.squad_by_id(0, id);
+        if (squad != nullptr) hp_after += squad->hp;
+    }
+    CHECK(hp_before - hp_after == kHexSpearDamage);  // 一队守军只攻击一次
+    // 守军存活期间：不能开始占领，也没有进度。
+    CHECK(match.guards_remaining(site_id) == 1);
+    CHECK(match.sites()[site_id].capturer == -1);
+    CHECK(match.sites()[site_id].progress == 0);
+    CHECK(match.sites()[site_id].owner == -1);
 
-    // 两次“自己回合开始”确认后易主。
-    for (int guard = 0; guard < 6 && match.sites()[kSiteCaptureTest].owner != 0; ++guard) {
+    // 用真实攻击清掉守军；清空当回合结束即可开始原来的占领。
+    for (int turn = 0; turn < 12 && match.guards_remaining(site_id) > 0; ++turn) {
         advance_to(match, 0);
-        CHECK(in_region(match, kSiteCaptureTest, match.squad_by_id(0, attacker)));
-        end_active(match);
-        advance_to(match, 1);
+        for (const std::uint16_t id : ids) {
+            if (attack_guard_in_range(match, 0, id, site_id)) continue;
+            const HexSquad* squad = match.squad_by_id(0, id);
+            const HexSquad* guard = nearest_guard(match, site_id, squad != nullptr ? squad->pos
+                                                                                  : center);
+            if (squad == nullptr || guard == nullptr || squad->ap <= 0) continue;
+            move_toward(match, 0, id, guard->pos);
+        }
+        const bool dead = match.guards_remaining(site_id) == 0;
+        CHECK(match.end_turn(0) == PlayResult::Ok);
+        if (dead) break;
+    }
+    CHECK(match.guards_remaining(site_id) == 0);
+    CHECK(match.sites()[site_id].capturer == 0);
+
+    advance_to(match, 0);
+    CHECK(match.sites()[site_id].progress == 1);  // 第一次自己回合开始确认
+    CHECK(match.sites()[site_id].owner == -1);
+    end_active(match);
+    advance_to(match, 0);
+    CHECK(match.sites()[site_id].owner == 0);  // 第二次确认后按原规则易主
+    CHECK(match.sites()[site_id].progress == 0);
+    CHECK(match.territory(0) == 2);
+}
+
+TEST(HexGuardsStrikeOnlyCurrentPlayerIntruders) {
+    HexMatch match = make_match({1800, 1800, 0, 0}, 8282u, 40, 8);
+    const int site_id = 0;
+    const Axial center = match.sites()[site_id].center;
+
+    advance_to(match, 0);
+    CHECK(deploy_near(match, 0, center, kHexCardSpear));
+    CHECK(deploy_near(match, 0, center, kHexCardSpear));
+    std::uint16_t intruder = 0;
+    std::uint16_t home_guard = 0;
+    for (const HexSquad& squad : match.squads()) {
+        if (squad.owner != 0) continue;
+        if (intruder == 0) {
+            intruder = squad.id;
+        } else {
+            home_guard = squad.id;
+        }
+    }
+    CHECK(intruder != 0 && home_guard != 0);
+    end_active(match);  // 部署当回合没有 AP
+
+    // 只把第一支部队送进区域；第二支留在家里。
+    for (int turn = 0; turn < 8; ++turn) {
+        advance_to(match, 0);
+        const HexSquad* squad = match.squad_by_id(0, intruder);
+        CHECK(squad != nullptr);
+        if (squad == nullptr) return;
+        if (match.in_site_region(site_id, squad->pos)) break;
+        CHECK(move_toward(match, 0, intruder, center));
         end_active(match);
     }
-    CHECK(match.sites()[kSiteCaptureTest].owner == 0);
-    CHECK(match.sites()[kSiteCaptureTest].progress == 0);
-    CHECK(match.territory(0) == 2);
-    CHECK(match.player(0).wallet >= kHexArrowCost);
+    advance_to(match, 0);
+    const HexSquad* intruder_squad = match.squad_by_id(0, intruder);
+    const HexSquad* home_squad = match.squad_by_id(0, home_guard);
+    CHECK(intruder_squad != nullptr && home_squad != nullptr);
+    if (intruder_squad == nullptr || home_squad == nullptr) return;
+    CHECK(match.in_site_region(site_id, intruder_squad->pos));
+    CHECK(!match.in_site_region(site_id, home_squad->pos));
 
-    // 在刚拿下的资源点里修一座箭塔（工地）。
-    const Axial tower_cell = free_region_cell(match, kSiteCaptureTest);
+    const Axial guard_cell = match.sites()[site_id].center;
+    const int intruder_before = intruder_squad->hp;
+    const int home_before = home_squad->hp;
+    CHECK(match.end_turn(0) == PlayResult::Ok);
+
+    const HexSquad* after_intruder = match.squad_by_id(0, intruder);
+    const HexSquad* after_home = match.squad_by_id(0, home_guard);
+    CHECK(after_intruder != nullptr && after_home != nullptr);
+    if (after_intruder == nullptr || after_home == nullptr) return;
+    CHECK(after_intruder->hp == intruder_before - kHexSpearDamage);  // 只打侵入者
+    CHECK(after_home->hp == home_before);                            // 不碰区域外部队
+    CHECK(match.squads()[0].owner == -1);  // 守军仍是固定中立单位
+    bool guard_still_at_center = false;
+    for (const HexSquad* guard : site_guards(match, site_id)) {
+        if (guard->pos == guard_cell) guard_still_at_center = true;
+    }
+    CHECK(guard_still_at_center);
+
+    // 其他玩家回合：当前玩家不是 seat 0，守军不能再打 seat 0 的侵入者。
+    for (int step = 0; step < kHexPlayers && match.active() != 0; ++step) {
+        const int active = match.active();
+        CHECK(active >= 0);
+        if (active < 0) break;
+        CHECK(match.end_turn(active) == PlayResult::Ok);
+        const HexSquad* unchanged = match.squad_by_id(0, intruder);
+        CHECK(unchanged != nullptr);
+        if (unchanged != nullptr) CHECK(unchanged->hp == after_intruder->hp);
+    }
+    CHECK(match.active() == 0);
+    // 守军不创建俘获进度。
+    CHECK(match.sites()[site_id].capturer == -1);
+    CHECK(match.sites()[site_id].progress == 0);
+}
+
+TEST(HexLargeSiteIncome) {
+    HexMatch match = make_match({1800, 1800, 0, 0}, 3333u, 48, 8);
+    const int site_id = kSiteCaptureTest;  // 大点：收入 2
+    CHECK(match.sites()[site_id].size == SiteSize::Large);
+    CHECK(match.sites()[site_id].income == kHexLargeSiteIncome);
+
+    CHECK(capture_site(match, 0, site_id));
+    CHECK(match.sites()[site_id].owner == 0);
+    CHECK(match.guards_remaining(site_id) == 0);
+    CHECK(match.territory(0) == 2);
+    const int wallet_at_capture = match.player(0).wallet;
+    const int earned_at_capture = match.player(0).earned;
+
+    end_active(match);
+    advance_to(match, 0);
+    // 家园 1 + 大点 2；earned 与钱包同一笔据点收入（不含家园）。
+    CHECK(match.player(0).wallet == wallet_at_capture + kHexHomeTerritory + 2);
+    CHECK(match.player(0).earned == earned_at_capture + 2);
+    CHECK(match.territory(0) == 2);
+}
+
+TEST(HexAiCapturesGuardedSite) {
+    HexMatch match;
+    HexConfig config;
+    config.seed = 20261203u;
+    config.normal_rounds = 40;
+    config.overtime_rounds = 8;
+    const std::array<int, kHexPlayers> colors{0, 1, 2, 3};
+    CHECK(match.start(config, colors));
+
+    HexAi brain;
+    brain.reset(0, AiLevel::Hard);
+    bool captured = false;
+    for (int guard = 0; guard < 4000 && !match.finished() && !captured; ++guard) {
+        const int active = match.active();
+        CHECK(active >= 0);
+        if (active < 0) break;
+        if (active == 0) {
+            if (!brain.step(match)) {
+                CHECK(match.end_turn(0) == PlayResult::Ok);
+            }
+        } else {
+            CHECK(match.end_turn(active) == PlayResult::Ok);
+        }
+        captured = match.owned_site_count(0) > 0;
+    }
+    CHECK(captured);  // AI 必须能打掉守军并占下受保护资源点
+    CHECK(match.owned_site_count(0) > 0);
+}
+
+// ---- 占领 / 争夺 / 易主 ----------------------------------------------------
+
+TEST(HexCaptureContestedAndOwnershipTransfer) {
+    HexMatch match = make_match({1800, 1800, 0, 0}, 909u, 40, 8);
+    const int site_id = kSiteCaptureTest;
+    const Axial center = match.sites()[site_id].center;
+    const Axial wait = offset_to_axial(9, 3);  // 距中心 >1：区域外
+
+    // 先用真实战斗清掉中立守军，再按原两回合节奏占领。
+    CHECK(capture_site(match, 0, site_id));
+    CHECK(match.sites()[site_id].owner == 0);
+    CHECK(match.guards_remaining(site_id) == 0);
+    CHECK(match.sites()[site_id].progress == 0);
+    CHECK(match.territory(0) == 2);
+
+    // 在刚拿下的资源点里修一座箭塔（工地），下一个自己回合完工。
+    for (int guard = 0; guard < 6 && match.player(0).wallet < kHexArrowCost; ++guard) {
+        end_active(match);
+        advance_to(match, 0);
+    }
+    CHECK(match.player(0).wallet >= kHexArrowCost);
+    const Axial tower_cell = free_region_cell(match, site_id);
     CHECK(match.build_arrow(0, tower_cell) == PlayResult::Ok);
     bool tower_in_site = false;
     for (const HexTower& tower : match.towers()) {
-        if (tower.owner == 0 && match.in_site_region(kSiteCaptureTest, tower.pos)) {
+        if (tower.owner == 0 && match.in_site_region(site_id, tower.pos)) {
             tower_in_site = true;
         }
     }
     CHECK(tower_in_site);
-    CHECK(!match.towers().empty());
     end_active(match);
+    advance_to(match, 0);
+    bool tower_ready = false;
+    for (const HexTower& tower : match.towers()) {
+        if (tower.owner == 0 && match.in_site_region(site_id, tower.pos) && tower.ready) {
+            tower_ready = true;
+        }
+    }
+    CHECK(tower_ready);
 
-    // seat 1 进入同一区域：争夺可视化 = contested true。
-    for (int guard = 0; guard < 10; ++guard) {
+    // seat 1 派两支部队进入同一区域：争夺可视化 = contested true。
+    // 两支部队是刻意的：seat 0 的箭塔会持续点掉最近的侵入者，一支不一定够撑到易主。
+    advance_to(match, 1);
+    CHECK(deploy_near(match, 1, center, kHexCardSpear));
+    CHECK(deploy_near(match, 1, center, kHexCardSpear));
+    std::vector<std::uint16_t> defenders;
+    for (const HexSquad& squad : match.squads()) {
+        if (squad.owner == 1 && squad.hp > 0) defenders.push_back(squad.id);
+    }
+    CHECK(defenders.size() == 2);
+    end_active(match);  // 部署当回合没有 AP
+    bool any_inside = false;
+    for (int guard = 0; guard < 12 && !any_inside; ++guard) {
         advance_to(match, 1);
-        const HexSquad* squad = match.squad_by_id(1, defender);
-        CHECK(squad != nullptr);
-        if (squad != nullptr && match.in_site_region(kSiteCaptureTest, squad->pos)) break;
-        CHECK(move_toward(match, 1, defender, center));
-        end_active(match);
-        advance_to(match, 0);
+        for (const std::uint16_t id : defenders) {
+            const HexSquad* squad = match.squad_by_id(1, id);
+            if (squad != nullptr && !match.in_site_region(site_id, squad->pos)) {
+                move_toward(match, 1, id, center);
+            }
+        }
+        for (const std::uint16_t id : defenders) {
+            const HexSquad* squad = match.squad_by_id(1, id);
+            if (squad != nullptr && match.in_site_region(site_id, squad->pos)) {
+                any_inside = true;
+            }
+        }
         end_active(match);
     }
-    CHECK(in_region(match, kSiteCaptureTest, match.squad_by_id(1, defender)));
-    if (match.active() == 1) end_active(match);  // 让 seat 1 的回合完整结束
-    CHECK(match.sites()[kSiteCaptureTest].contested);
-    CHECK(match.sites()[kSiteCaptureTest].owner == 0);
+    CHECK(any_inside);
+    if (!any_inside) return;
+    CHECK(match.sites()[site_id].contested);
+    CHECK(match.sites()[site_id].owner == 0);
 
-    // seat 0 离开区域：争夺解除；seat 1 单独开始易主尝试。
-    advance_to(match, 0);
-    CHECK(match.sites()[kSiteCaptureTest].contested);
-    CHECK(move_toward(match, 0, attacker, wait));
-    const HexSquad* left = match.squad_by_id(0, attacker);
-    CHECK(left != nullptr && !match.in_site_region(kSiteCaptureTest, left->pos));
-    end_active(match);
-    CHECK(!match.sites()[kSiteCaptureTest].contested);
+    // seat 0 全军离开区域：争夺解除；seat 1 单独开始易主尝试。
+    for (int guard = 0; guard < 12; ++guard) {
+        advance_to(match, 0);
+        bool any_owner_inside = false;
+        std::vector<std::uint16_t> ids;
+        for (const HexSquad& squad : match.squads()) {
+            if (squad.owner == 0 && squad.hp > 0) ids.push_back(squad.id);
+        }
+        for (const std::uint16_t id : ids) {
+            const HexSquad* squad = match.squad_by_id(0, id);
+            if (squad == nullptr || !match.in_site_region(site_id, squad->pos)) continue;
+            any_owner_inside = true;
+            move_toward(match, 0, id, wait);
+        }
+        end_active(match);
+        advance_to(match, 1);
+        end_active(match);
+        if (!any_owner_inside) break;
+    }
+    bool still_inside = false;
+    for (const HexSquad& squad : match.squads()) {
+        if (squad.owner == 0 && squad.hp > 0 && match.in_site_region(site_id, squad.pos)) {
+            still_inside = true;
+        }
+    }
+    CHECK(!still_inside);
+    CHECK(!match.sites()[site_id].contested);
+    int defenders_inside = 0;
+    for (const HexSquad& squad : match.squads()) {
+        if (squad.owner == 1 && squad.hp > 0 && match.in_site_region(site_id, squad.pos)) {
+            ++defenders_inside;
+        }
+    }
+    CHECK(defenders_inside >= 1);
+    if (defenders_inside < 1) return;
 
-    advance_to(match, 1);
-    end_active(match);  // seat 1 回合结束：单方在场，开始易主尝试
-    CHECK(match.sites()[kSiteCaptureTest].capturer == 1);
-
-    advance_to(match, 1);
-    CHECK(match.sites()[kSiteCaptureTest].progress == 1);
-    end_active(match);
-    advance_to(match, 0);
-    end_active(match);
-
-    advance_to(match, 1);
-    CHECK(match.sites()[kSiteCaptureTest].owner == 1);
-    CHECK(match.sites()[kSiteCaptureTest].progress == 0);
+    // seat 1 单方在场后沿用原占领时长完成易主。
+    for (int guard = 0; guard < 12 && match.sites()[site_id].owner != 1; ++guard) {
+        advance_to(match, 1);
+        if (match.sites()[site_id].owner == 1) break;
+        end_active(match);
+    }
+    CHECK(match.sites()[site_id].owner == 1);
+    CHECK(match.sites()[site_id].progress == 0);
     CHECK(match.territory(1) == 2);
     // 易主瞬间删除前主人在该区域的塔（含工地）。
     for (const HexTower& tower : match.towers()) {
-        CHECK(!(tower.owner == 0 &&
-                match.in_site_region(kSiteCaptureTest, tower.pos)));
+        CHECK(!(tower.owner == 0 && match.in_site_region(site_id, tower.pos)));
     }
 }
 
 // ---- 钱包 / 粘性门槛 -------------------------------------------------------
 
 TEST(HexWalletIncomeAndStickyGates) {
-    HexMatch match = make_match({1800, 1800, 0, 0}, 5150u, 32, 8);
-    const Axial site = match.sites()[kSiteCaptureTest].center;
+    HexMatch match = make_match({1800, 1800, 0, 0}, 5150u, 40, 8);
+    const int site_id = 0;  // 小点：收入 1
+    const Axial site = match.sites()[site_id].center;
 
     advance_to(match, 0);
     CHECK(deploy_near(match, 0, site, kHexCardSpear));
     CHECK(match.player(0).wallet == 1);  // 开局 2，长矛 1
     CHECK(match.player(0).earned == 0);
-    const std::uint16_t id = first_id(match, 0);
     end_active(match);
 
     advance_to(match, 0);
     CHECK(match.player(0).wallet == 2);  // 第一个自己回合无收入；第二回合 +1 家园
     CHECK(match.player(0).earned == 0);
 
-    bool owned = false;
-    for (int guard = 0; guard < 12 && !owned; ++guard) {
-        advance_to(match, 0);
-        const HexSquad* squad = match.squad_by_id(0, id);
-        CHECK(squad != nullptr);
-        if (squad == nullptr) return;
-        if (match.sites()[kSiteCaptureTest].owner != 0) {
-            if (!match.in_site_region(kSiteCaptureTest, squad->pos)) {
-                CHECK(move_toward(match, 0, id, site));
-            }
-        }
-        owned = match.sites()[kSiteCaptureTest].owner == 0;
-        if (owned) break;  // 停在“刚拿下”的回合，收入还没结算
-        end_active(match);
-        advance_to(match, 1);
-        end_active(match);
-    }
-    CHECK(owned);
-    if (!owned) return;
+    // 真实战斗清掉守军后按原规则占领小点。
+    CHECK(capture_site(match, 0, site_id));
+    CHECK(match.sites()[site_id].owner == 0);
+    CHECK(match.guards_remaining(site_id) == 0);
     CHECK(match.territory(0) == 2);
     CHECK(match.player(0).earned == 0);  // 收入在新占点的下一个自己回合才结算
 
     const int wallet_at_capture = match.player(0).wallet;
     end_active(match);
-    advance_to(match, 0);  // 下一自己回合开始：家园 + 1 资源点
+    advance_to(match, 0);  // 下一自己回合开始：家园 1 + 小点 1
     CHECK(match.player(0).wallet == wallet_at_capture + 2);
     CHECK(match.player(0).earned == 1);
     CHECK(match.territory(0) == 2);
@@ -564,20 +1003,17 @@ TEST(HexWalletIncomeAndStickyGates) {
             CHECK(player.passive_unlocked);
             CHECK(player.evolution_unlocked);
             saw_evolution = true;
+            break;
         }
-        end_active(match);
-        advance_to(match, 1);
         end_active(match);
     }
     CHECK(saw_passive);
     CHECK(saw_evolution);
     CHECK(match.player(0).territory == 2);
 
-    // 粘性：再过两轮（收入继续增加）门槛标志不回退。
+    // 粘性：再过两个自己回合（收入继续增加）门槛标志不回退。
     for (int i = 0; i < 2; ++i) {
         advance_to(match, 0);
-        end_active(match);
-        advance_to(match, 1);
         end_active(match);
     }
     CHECK(match.player(0).passive_unlocked);
@@ -588,43 +1024,52 @@ TEST(HexWalletIncomeAndStickyGates) {
 // ---- 击杀回收牌 ------------------------------------------------------------
 
 TEST(HexSquadDeathRecyclesCardToDeckTail) {
-    HexMatch match = make_match({1800, 1800, 0, 0}, 6161u);
+    HexMatch match = make_match({1800, 1800, 0, 0}, 6161u, 40, 8);
+    const Axial rally = offset_to_axial(12, 0);  // 顶部空地，避开所有守军区域
 
     advance_to(match, 0);
-    CHECK(deploy_near(match, 0, match.sites()[kSiteCaptureTest].center, kHexCardSpear));
+    CHECK(deploy_near(match, 0, rally, kHexCardSpear));
     const std::uint16_t killer = first_id(match, 0);
     end_active(match);
     advance_to(match, 1);
-    CHECK(deploy_near(match, 1, match.sites()[kSiteCaptureTest].center, kHexCardSpear));
+    CHECK(deploy_near(match, 1, rally, kHexCardSpear));
     const std::uint16_t victim = first_id(match, 1);
     end_active(match);
     CHECK(match.player(1).deck.size() == 2);
 
-    // 双方都走到中央资源点；seat 1 不反抗，只结束回合。
-    const Axial center = match.sites()[kSiteCaptureTest].center;
-    for (int guard = 0; guard < 10; ++guard) {
+    // 双方绕开资源点区域到顶部空地会合；seat 1 不反抗，只结束回合。
+    bool met = false;
+    for (int guard = 0; guard < 20 && !met; ++guard) {
         advance_to(match, 0);
         const HexSquad* squad = match.squad_by_id(0, killer);
-        CHECK(squad != nullptr);
-        if (squad == nullptr) return;
         const HexSquad* target = match.squad_by_id(1, victim);
-        CHECK(target != nullptr);
-        if (target == nullptr) return;
-        if (hex_distance(squad->pos, target->pos) > 1) {
-            CHECK(move_toward(match, 0, killer, target->pos));
+        CHECK(squad != nullptr && target != nullptr);
+        if (squad == nullptr || target == nullptr) return;
+        if (hex_distance(squad->pos, target->pos) <= 1) {
+            met = true;
+        } else {
+            move_toward_safe(match, 0, killer, target->pos);
         }
         end_active(match);
+
         advance_to(match, 1);
         const HexSquad* other = match.squad_by_id(1, victim);
-        if (other != nullptr && !match.in_site_region(kSiteCaptureTest, other->pos)) {
-            CHECK(move_toward(match, 1, victim, center));
+        const HexSquad* hunter = match.squad_by_id(0, killer);
+        CHECK(other != nullptr && hunter != nullptr);
+        if (other == nullptr || hunter == nullptr) return;
+        if (hex_distance(other->pos, hunter->pos) <= 1) {
+            met = true;
+        } else {
+            move_toward_safe(match, 1, victim, hunter->pos);
         }
         end_active(match);
         if (hex_distance(match.squad_by_id(0, killer)->pos,
                          match.squad_by_id(1, victim)->pos) <= 1) {
-            break;
+            met = true;
         }
     }
+    CHECK(met);
+    if (!met) return;
 
     int hits = 0;
     for (int guard = 0; guard < 10 && match.squad_by_id(1, victim) != nullptr; ++guard) {
@@ -681,7 +1126,11 @@ TEST(HexLastSurvivorByCoreAttack) {
     advance_to(match, 1);
     CHECK(deploy_near(match, 1, match.player(1).core, kHexCardSpear));
     end_active(match);
-    CHECK(match.squads().size() == 2);
+    int player_squads = 0;
+    for (const HexSquad& squad : match.squads()) {
+        if (squad.owner >= 0) ++player_squads;
+    }
+    CHECK(player_squads == 2);
 
     bool won = false;
     for (int guard = 0; guard < 20 && !won; ++guard) {

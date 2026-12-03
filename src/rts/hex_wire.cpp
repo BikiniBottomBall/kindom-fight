@@ -31,6 +31,10 @@ void append_move(std::string& out, Axial cell, int cost) {
 
 void append_bool(std::string& out, bool value) { out += value ? "true" : "false"; }
 
+[[nodiscard]] const char* site_size_name(SiteSize size) {
+    return size == SiteSize::Large ? "large" : "small";
+}
+
 std::string json_escape(std::string_view input) {
     std::string out;
     out.reserve(input.size() + 2);
@@ -133,6 +137,11 @@ std::string encode_map_json(const HexMatch& match) {
         out += std::to_string(offset[0]);
         out += ",\"r\":";
         out += std::to_string(offset[1]);
+        // OMP 契约：size 为 small/large，income 为正整数 1/2。
+        out += ",\"size\":\"";
+        out += site_size_name(site.size);
+        out += "\",\"income\":";
+        out += std::to_string(site.income);
         out += '}';
     }
     out += "],\"alliances\":[";
@@ -328,6 +337,9 @@ std::string encode_snapshot_json(const HexMatch& match, int viewer) {
         out += std::to_string(site.progress);
         out += ",\"contested\":";
         append_bool(out, site.contested);
+        // OMP 契约：存活守军数；>0 时区域受保护、不可开始/完成占领。
+        out += ",\"guards_remaining\":";
+        out += std::to_string(match.guards_remaining(site.id));
         out += '}';
     }
 

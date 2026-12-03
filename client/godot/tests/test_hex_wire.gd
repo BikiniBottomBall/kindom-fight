@@ -19,6 +19,7 @@ func _initialize() -> void:
 func _run() -> void:
 	_check_welcome()
 	_check_map()
+	_check_legacy_map_sites()
 	_check_snapshot()
 	_check_action_reply()
 	_check_commands()
@@ -65,6 +66,20 @@ func _check_map() -> void:
 	_eq(int(parsed.bases[0].q), 3, "核心 (3,3)")
 	_eq(int(parsed.bases[3].r), 15, "核心 (21,15)")
 	_eq(int(parsed.alliances[1]), 1, "座次颜色映射")
+	_eq(str(parsed.sites[8].size), "large", "大资源点 size=large")
+	_eq(int(parsed.sites[8].income), 2, "大资源点收入 2")
+	_eq(str(parsed.sites[0].size), "small", "小资源点 size=small")
+	_eq(int(parsed.sites[0].income), 1, "小资源点收入 1")
+
+
+func _check_legacy_map_sites() -> void:
+	var legacy := []
+	for site in Fixture.SITES:
+		legacy.append({"id": int(site.id), "q": int(site.q), "r": int(site.r)})
+	var parsed := HexWire.parse_map(Fixture.map_bytes({"sites": legacy}))
+	_ok(bool(parsed.ok), "旧 Map.sites 没有 size/income 仍可解析")
+	_eq(str(parsed.sites[8].size), "small", "旧协议缺省按小点")
+	_eq(int(parsed.sites[8].income), 1, "旧协议缺省收入 1")
 
 
 func _check_snapshot() -> void:
@@ -78,15 +93,29 @@ func _check_snapshot() -> void:
 	_eq((snap.players as Array).size(), 4, "四家玩家")
 	_eq((snap.order as Array).size(), 4, "最终顺序 4 席")
 	_eq((snap.rolls as Array).size(), 4, "四颗骰子记录")
-	_eq((snap.units as Array).size(), 3, "3 支兵团")
+	_eq((snap.units as Array).size(), 4, "4 支兵团（含 1 支中立守军）")
 	_eq((snap.deploy as Array).size() > 0, true, "有合法部署格")
 	_eq((snap.build as Array).size() > 0, true, "有合法建造格")
 	var unit: Dictionary = snap.units[0]
 	_eq(int(unit.ap), 3, "兵团独立 AP")
 	_eq(unit.moves[0], Vector3i(5, 3, 1), "moves 保留 q,r,cost")
 	_eq(unit.targets[0], Vector2i(6, 3), "targets 转成 Vector2i")
+	var guard: Dictionary = snap.units[3]
+	_eq(int(guard.owner), -1, "中立守军 owner=-1")
+	_eq(int(guard.card), HexRules.CARD_SPEAR, "中立守军沿用 card 字段")
+	_eq(int(guard.hp), 320, "中立守军沿用 hp 字段")
 	_eq((snap.sites as Array).size(), 9, "9 个资源点状态")
 	_ok(bool(snap.sites[2].contested), "争夺状态保留")
+	_eq(int(snap.sites[8].guards_remaining), 1, "大点剩余守军 1")
+	_eq(int(snap.sites[0].guards_remaining), 0, "无守军点为 0")
+	var old_sites := []
+	for site in Fixture.base_snapshot().sites:
+		old_sites.append({"id": int(site.id), "owner": int(site.owner),
+			"capturer": int(site.capturer), "progress": int(site.progress),
+			"contested": bool(site.contested)})
+	var legacy := HexWire.parse_snapshot(Fixture.snapshot_bytes({"sites": old_sites}))
+	_ok(bool(legacy.ok), "旧 Snapshot.sites 没有 guards_remaining 仍可解析")
+	_eq(int(legacy.snap.sites[8].guards_remaining), 0, "旧协议守军缺省 0")
 
 
 func _check_action_reply() -> void:
@@ -118,6 +147,14 @@ func _check_version_mismatches() -> void:
 	_ok(str(map_version.error).contains("version"), "Map 版本错误说明")
 	var layout := HexWire.parse_map(Fixture.map_bytes({"layout": "even-r"}))
 	_ok(not bool(layout.ok), "非 odd-r layout 必须拒绝")
+	var bad_size := Fixture.SITES.duplicate(true)
+	bad_size[0]["size"] = "medium"
+	var site_size := HexWire.parse_map(Fixture.map_bytes({"sites": bad_size}))
+	_ok(not bool(site_size.ok), "非法 site.size 必须拒绝")
+	var bad_income := Fixture.SITES.duplicate(true)
+	bad_income[1]["income"] = 3
+	var site_income := HexWire.parse_map(Fixture.map_bytes({"sites": bad_income}))
+	_ok(not bool(site_income.ok), "非法 site.income 必须拒绝")
 	var terrain := HexWire.parse_map(Fixture.map_bytes({"terrain": [0, 1]}))
 	_ok(not bool(terrain.ok), "terrain 数量不匹配必须拒绝")
 	var snap_version := HexWire.parse_snapshot(Fixture.snapshot_bytes({"version": 2}))

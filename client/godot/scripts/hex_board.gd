@@ -243,7 +243,7 @@ func _draw_labels() -> void:
 	var terrain: Array = map_data.get("terrain", [])
 	for base in map_data.get("bases", []):
 		var owner := int(base.owner)
-		var player := _player(owner)
+		var player := HexRules.player_of(snapshot, owner)
 		var hp := int(player.get("hp", 0))
 		var maximum := int(player.get("max_hp", int(base.max_hp)))
 		var center := HexRules.hex_to_world(int(base.q), int(base.r), HEX_SIZE)
@@ -257,32 +257,47 @@ func _draw_labels() -> void:
 			color.lightened(0.26), 14)
 	for site in map_data.get("sites", []):
 		var site_id := int(site.id)
-		var state := _site_state(site_id)
+		var state := HexRules.site_state(snapshot, site_id)
 		var cell := Vector2i(int(site.q), int(site.r))
 		var center := HexRules.hex_to_world(cell.x, cell.y, HEX_SIZE)
 		var owner := int(state.get("owner", -1))
 		var capturer := int(state.get("capturer", -1))
 		var progress := int(state.get("progress", 0))
 		var contested := bool(state.get("contested", false))
+		var guards := HexRules.site_guards(state)
+		var income := HexRules.site_income(site)
 		var hovered := hover_hex == cell
-		var active := owner >= 0 or capturer >= 0 or progress > 0 or contested
+		var active := owner >= 0 or capturer >= 0 or progress > 0 or contested or guards > 0
 		var color := HexRules.seat_color(map_data, owner) if owner >= 0 else Color("#d8ccff")
+		var occupied := _has_unit_at(cell)
+		var label_at: Vector2
+		if occupied or HexRules.site_size(site) == "large":
+			# 大点塔冠高、或有兵团同格时，标签落到格子下方，别盖住模型/兵团。
+			label_at = world_to_screen(center) + Vector2(0, 22)
+		else:
+			label_at = world_to_screen(center, 55.0 if active or hovered else 34.0)
 		if hovered:
-			_label(world_to_screen(center, 58.0), "S%d · %s" % [site_id, _site_caption(state)],
+			_label(label_at, "S%d %s · 收入 +%d · 守军 %d · %s" % [
+					site_id, HexRules.site_size_label(site), income, guards,
+					_site_short(state)],
 				color.lightened(0.24), 12)
 		elif active:
-			_label(world_to_screen(center, 50.0), "S%d %s" % [site_id, _site_short(state)],
+			_label(label_at, HexRules.site_badge(site, state),
 				color.lightened(0.2), 11)
 		else:
-			_label(world_to_screen(center, 30.0), "S%d" % site_id, Color("#d8ccff"), 10)
+			_label(label_at, HexRules.site_badge(site, state),
+				Color("#d8ccff"), 10)
 		if not active and not hovered:
 			continue
 		var screen := world_to_screen(center)
-		var ring_radius := _screen_radius(center, HEX_SIZE * 0.92)
+		var ring_radius := _screen_radius(center, HEX_SIZE * HexRules.SITE_RADIUS_PX)
 		if ring_radius > 1.0:
 			if owner >= 0:
 				draw_arc(screen, ring_radius, 0.0, TAU, 40,
 					Color(HexRules.seat_color(map_data, owner), 0.8), 2.6, true)
+			elif guards > 0:
+				draw_arc(screen, ring_radius, 0.0, TAU, 40,
+					Color(HexRules.NEUTRAL_COLOR, 0.8), 2.4, true)
 			if capturer >= 0 and progress > 0:
 				var fraction := clampf(float(progress) / 2.0, 0.0, 1.0)
 				draw_arc(screen, ring_radius + 5.0, -PI * 0.5,
@@ -306,14 +321,16 @@ func _draw_labels() -> void:
 	for unit in snapshot.get("units", []):
 		var center := HexRules.hex_to_world(int(unit.q), int(unit.r), HEX_SIZE)
 		var screen := world_to_screen(center, 72.0)
-		var color := HexRules.seat_color(map_data, int(unit.owner))
+		var owner := int(unit.owner)
+		var neutral := HexRules.is_neutral_owner(owner)
+		var color := HexRules.unit_color(map_data, owner)
 		var id := int(unit.id)
 		var show_name := id == selected_unit_id or hover_hex == Vector2i(int(unit.q), int(unit.r))
 		if show_name:
 			var form := int(unit.form)
 			var unit_name := HexRules.form_name(form) if form > 0 \
 				else HexRules.basic_name(int(unit.card))
-			var name := "%s · 移动 %d/%d%s" % [
+			var name := "中立守军 · %s" % unit_name if neutral else "%s · 移动 %d/%d%s" % [
 				unit_name, int(unit.ap), int(unit.max_ap),
 				" · 可攻" if bool(unit.can_attack) else ""]
 			_label(screen + Vector2(0, -10), name, color.lightened(0.3), 11)
@@ -323,19 +340,6 @@ func _draw_labels() -> void:
 		if index >= 0 and index < terrain.size() and int(terrain[index]) != 0:
 			_label(world_to_screen(HexRules.hex_to_world(hover_hex.x, hover_hex.y, HEX_SIZE))
 				+ Vector2(0, -20), "不可通行", Color("#ffb0a0"), 12)
-
-
-func _site_caption(state: Dictionary) -> String:
-	var owner := int(state.get("owner", -1))
-	var capturer := int(state.get("capturer", -1))
-	var progress := int(state.get("progress", 0))
-	if bool(state.get("contested", false)):
-		return "争夺中 · 暂停"
-	if capturer >= 0 and progress > 0:
-		return "%s占领 %d/2" % [HexRules.faction_name(capturer), progress]
-	if owner >= 0:
-		return "%s持有 · +1" % HexRules.faction_name(owner)
-	return "中立 · 占领得 +1 领地"
 
 
 func _site_short(state: Dictionary) -> String:
@@ -351,18 +355,11 @@ func _site_short(state: Dictionary) -> String:
 	return "中立"
 
 
-func _player(owner: int) -> Dictionary:
-	var players: Array = snapshot.get("players", [])
-	if owner >= 0 and owner < players.size():
-		return players[owner]
-	return {}
-
-
-func _site_state(site_id: int) -> Dictionary:
-	for site in snapshot.get("sites", []):
-		if int(site.id) == site_id:
-			return site
-	return {}
+func _has_unit_at(cell: Vector2i) -> bool:
+	for unit in snapshot.get("units", []):
+		if int(unit.q) == cell.x and int(unit.r) == cell.y:
+			return true
+	return false
 
 
 func _screen_radius(center: Vector2, world_radius: float) -> float:

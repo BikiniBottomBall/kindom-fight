@@ -35,7 +35,7 @@ echo "[godot] $GODOT"
 "$GODOT" --version 2>/dev/null | tail -n 1
 
 status=0
-for suite in tests/test_decoder.gd tests/test_hex_coords.gd tests/test_hex_wire.gd tests/test_hex_main.gd; do
+for suite in tests/test_decoder.gd tests/test_hex_coords.gd tests/test_hex_wire.gd tests/test_hex_main.gd tests/test_hex_terrain_assets.gd; do
     echo "--- $suite ---"
     if ! "$GODOT" --headless --path client/godot --script "res://$suite"; then
         echo "[fail] $suite 退出码非 0"

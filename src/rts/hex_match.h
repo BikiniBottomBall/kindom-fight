@@ -28,6 +28,15 @@ inline constexpr int kHexPlayers = 4;
 inline constexpr int kHexHomeRadius = 2;  // 含核心格
 inline constexpr int kHexSiteRadius = 1;  // 资源点区域 = 中心 + 6 邻居
 
+// ---- 资源点规模 ------------------------------------------------------------
+// 四个靠近基地的角位据点是“小点”（+1 资源/回合），其余五个是“大点”（+2）。
+// 领地仍按实占据点数；earned 累计据点收入（大点算 2），原进化阈值不变。
+enum class SiteSize { Small, Large };
+inline constexpr int kHexSmallSiteIncome = 1;
+inline constexpr int kHexLargeSiteIncome = 2;
+inline constexpr int kHexSmallSiteCount = 4;
+inline constexpr int kHexLargeSiteCount = 5;
+
 // ---- 回合 / 时间轴 ---------------------------------------------------------
 inline constexpr int kHexNormalRounds = 16;
 inline constexpr int kHexOvertimeRounds = 8;
@@ -161,19 +170,22 @@ struct HexConfig {
 
 struct HexSquad {
     std::uint16_t id = 0;
-    int owner = 0;
-    int card = 0;  // 40 / 41
-    int form = 0;  // 0 基础，1 守卫/长射，2 突击/速射
+    int owner = 0;       // -1 = 中立守军；0..3 = 玩家席位
+    int card = 0;        // 40 / 41
+    int form = 0;        // 0 基础，1 守卫/长射，2 突击/速射
     Axial pos{};
     int hp = 0;
     int max_hp = 0;
-    int damage = 0;  // 一次攻击的总伤害（速射 = 两发合计）
+    int damage = 0;      // 一次攻击的总伤害（速射 = 两发合计）
     int range = 0;
-    int shots = 1;   // 速射 = 2
+    int shots = 1;       // 速射 = 2
     int ap = 0;
     int max_ap = 0;
     bool ready = false;
     bool can_attack = false;
+    // >= 0 表示这是该资源点的中立守军（固定站位、不占玩家席位）；
+    // -1 表示普通玩家兵团。AI / 伤害 / 删除路径都必须先处理 -1。
+    int guard_site = -1;
 };
 
 struct HexTower {
@@ -189,6 +201,8 @@ struct HexTower {
 struct HexSite {
     int id = 0;
     Axial center{};
+    SiteSize size = SiteSize::Small;
+    int income = kHexSmallSiteIncome;  // 1 / 2：每次己方收入结算
     int owner = -1;
     int capturer = -1;
     int progress = 0;  // 0..2
@@ -262,6 +276,11 @@ public:
     [[nodiscard]] bool in_site_region(int site_id, Axial cell) const;
     [[nodiscard]] int site_index_at(Axial cell) const;  // 中心格；-1 = 不在中心
     [[nodiscard]] int site_owner(int site_id) const;
+    // 该资源点还活着的守军数量（0 = 未设防）。Guarded 区域不能开始/完成占领。
+    [[nodiscard]] int guards_remaining(int site_id) const;
+    [[nodiscard]] bool site_guarded(int site_id) const {
+        return guards_remaining(site_id) > 0;
+    }
     [[nodiscard]] std::vector<Axial> home_cells(int seat) const;
 
     // 客户端 / AI 的精确选项：非行动方返回空（“options empty off-turn”）。
@@ -299,7 +318,9 @@ private:
     void start_capture_attempts(int seat);
     void free_towers_in_site(int site_id, int owner);
     void advance_turn();
+    void spawn_site_guards();
     void fire_towers(int seat);
+    void fire_guards(int seat);
     void resolve_alive();
     void finish_match(int result);
     void eliminate(int seat);

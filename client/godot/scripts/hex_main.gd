@@ -1108,27 +1108,25 @@ func _refresh_hover() -> void:
 		parts.append("不可通行地形")
 	for site in map_data.get("sites", []):
 		if int(site.q) == cell.x and int(site.r) == cell.y:
-			var state := _site_state(int(site.id))
-			parts.append("S%d 资源点 · %s（回合结束有己方兵团即开始占领）" % [
-				int(site.id), _site_caption(state)])
+			var state := HexRules.site_state(snapshot, int(site.id))
+			parts.append("S%d %s · 收入 +%d · 守军 %d · %s" % [
+				int(site.id), HexRules.site_size_label(site), HexRules.site_income(site),
+				HexRules.site_guards(state), _site_caption(state)])
 	var unit := _unit_at(cell)
 	if not unit.is_empty():
-		parts.append("%s兵团 · 生命 %d/%d · 独立行动点 %d/%d" % [
-			HexRules.faction_name(int(unit.owner)), int(unit.hp), int(unit.max_hp),
-			int(unit.ap), int(unit.max_ap)])
+		if HexRules.is_neutral_owner(int(unit.owner)):
+			parts.append("中立守军 · 生命 %d/%d · 兵种 %s" % [
+				int(unit.hp), int(unit.max_hp), HexRules.basic_name(int(unit.card))])
+		else:
+			parts.append("%s兵团 · 生命 %d/%d · 独立行动点 %d/%d" % [
+				HexRules.faction_name(int(unit.owner)), int(unit.hp), int(unit.max_hp),
+				int(unit.ap), int(unit.max_ap)])
 	for tower in snapshot.get("towers", []):
 		if int(tower.q) == cell.x and int(tower.r) == cell.y:
 			parts.append("箭塔%s · 生命 %d/%d · 射程 %d" % [
 				"就绪" if bool(tower.ready) else "施工中",
 				int(tower.hp), int(tower.max_hp), int(tower.range)])
 	hover_info.text = "\n".join(parts)
-
-
-func _site_state(site_id: int) -> Dictionary:
-	for site in snapshot.get("sites", []):
-		if int(site.id) == site_id:
-			return site
-	return {}
 
 
 func _site_caption(state: Dictionary) -> String:
@@ -1140,7 +1138,7 @@ func _site_caption(state: Dictionary) -> String:
 	if capturer >= 0 and progress > 0:
 		return "%s占领 %d/2" % [HexRules.faction_name(capturer), progress]
 	if owner >= 0:
-		return "%s持有 · 每回合 +1" % HexRules.faction_name(owner)
+		return "%s持有" % HexRules.faction_name(owner)
 	return "中立 · 占领得 +1 领地"
 
 
@@ -1346,6 +1344,8 @@ func _on_hex_clicked(q: int, r: int) -> void:
 		if not other.is_empty():
 			if int(other.owner) == my_player:
 				_select_unit(int(other.id))
+			elif HexRules.is_neutral_owner(int(other.owner)):
+				_show_toast("中立守军不在当前攻击目标内（先点红色目标格）")
 			else:
 				_show_toast("敌方兵团不在当前攻击目标内（点击红色格攻击）")
 			return
@@ -1367,6 +1367,8 @@ func _on_hex_clicked(q: int, r: int) -> void:
 	if not unit_here.is_empty():
 		if int(unit_here.owner) == my_player:
 			_select_unit(int(unit_here.id))
+		elif HexRules.is_neutral_owner(int(unit_here.owner)):
+			_show_toast("中立守军驻守，不可选择；选中己方兵团后点红色格攻击")
 		else:
 			_show_toast("敌方兵团：选择己方兵团后查看红色攻击目标")
 		return
@@ -1377,14 +1379,22 @@ func _on_hex_clicked(q: int, r: int) -> void:
 
 
 func _select_unit(unit_id: int) -> void:
-	selected_unit_id = unit_id
 	selected_slot = -1
 	build_mode = false
 	build_button.set_pressed_no_signal(false)
-	var unit := _selected_unit()
-	if not unit.is_empty():
-		hint_label.text = "兵团 #%d：绿色格移动 · 红色格攻击 · 独立行动点 %d/%d" % [
-			unit_id, int(unit.ap), int(unit.max_ap)]
+	var unit := {}
+	for item in snapshot.get("units", []):
+		if int(item.id) == unit_id:
+			unit = item
+			break
+	if unit.is_empty() or HexRules.is_neutral_owner(int(unit.get("owner", -1))):
+		selected_unit_id = -1
+		hint_label.text = "中立守军不可选择；选中己方兵团后点红色格攻击"
+		_refresh_hud()
+		return
+	selected_unit_id = unit_id
+	hint_label.text = "兵团 #%d：绿色格移动 · 红色格攻击 · 独立行动点 %d/%d" % [
+		unit_id, int(unit.ap), int(unit.max_ap)]
 	_refresh_hud()
 
 

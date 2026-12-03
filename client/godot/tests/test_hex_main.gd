@@ -5,6 +5,7 @@ extends SceneTree
 const Main = preload("res://scripts/hex_main.gd")
 const HexWire = preload("res://scripts/hex_wire.gd")
 const HexRules = preload("res://scripts/hex_rules.gd")
+const BattleModels = preload("res://scripts/battle_models.gd")
 const Fixture = preload("res://tests/hex_fixture.gd")
 
 var _passed := 0
@@ -125,6 +126,57 @@ func _check_flow_clicks_and_hud() -> void:
 	main._select_unit(3)
 	_ok(str(main.unit_stats.text).contains("独立行动点 1/3"), "兵团 3 独立 AP 1/3")
 	main._cancel_selection()
+
+	# 中立守军 owner=-1：不能选为己方对象，hover 显示大点收入/守军与中性色。
+	main._select_unit(4)
+	_eq(main.selected_unit_id, -1, "中立守军不能被选为己方操作对象")
+	_ok(str(main.hint_label.text).contains("中立"), "选中中立守军给出不可选提示")
+	main.board.hover_hex = Vector2i(12, 9)
+	main._refresh_hover()
+	_ok(str(main.hover_info.text).contains("大点"), "hover 标出大资源点")
+	_ok(str(main.hover_info.text).contains("收入 +2"), "hover 标出大点收入 +2")
+	_ok(str(main.hover_info.text).contains("守军 1"), "hover 标出剩余守军 1")
+	_ok(str(main.hover_info.text).contains("中立守军"), "hover 标出中立守军")
+	main.board.hover_hex = Vector2i(-1, -1)
+	main._refresh_hover()
+
+	# 模型层：大点轮廓显著高于/宽于小点；中立色不是四方阵营色。
+	var models = BattleModels.new()
+	var small_box: AABB = models.get_model("node", 0, 0).get_aabb()
+	var large_box: AABB = models.get_model("node", 1, 0).get_aabb()
+	_ok(large_box.size.y > small_box.size.y * 1.8,
+		"大点模型高度 > 小点 1.8 倍（%.1f vs %.1f）" % [large_box.size.y, small_box.size.y])
+	_ok(large_box.size.x > small_box.size.x * 1.25,
+		"大点模型明显更宽（%.1f vs %.1f）" % [large_box.size.x, small_box.size.x])
+	_eq(BattleModels.faction(-1), HexRules.NEUTRAL_COLOR, "中立据点使用淡紫")
+	_eq(BattleModels.faction(BattleModels.GUARD_INDEX), HexRules.GUARD_COLOR,
+		"中立守军使用骨色")
+	_eq(HexRules.unit_color(main.map_data, -1), HexRules.GUARD_COLOR, "守军标签/血条骨色")
+	for faction in HexRules.FACTION_COLORS:
+		_ok(BattleModels.faction(BattleModels.GUARD_INDEX) != faction,
+			"守军骨色区别于四方阵营色")
+
+	# 同格大点 + 守军：据点标记缩小偏远端，兵团仍在格心（拾取/位置不变）。
+	var site_marker: Node3D
+	var guard_model: Node3D
+	for child in main.board._battle._piece_root.get_children():
+		if not child.has_meta("cell") or Vector2i(child.get_meta("cell")) != Vector2i(12, 9):
+			continue
+		if str(child.get_meta("category")) == "node":
+			site_marker = child
+		elif str(child.get_meta("category")) == "unit" and int(child.get_meta("owner")) == -1:
+			guard_model = child
+	_ok(site_marker != null, "大点位置生成据点模型")
+	_ok(guard_model != null, "同格中立守军生成单位模型")
+	if site_marker != null:
+		var center: Vector2 = HexRules.hex_to_world(12, 9, 96.0)
+		_ok(site_marker.scale.x < 1.45, "有兵团时据点标记缩小（%.2f）" % site_marker.scale.x)
+		_ok(site_marker.position.z < center.y - 20.0, "据点标记偏向镜头远侧")
+	if guard_model != null:
+		var center: Vector2 = HexRules.hex_to_world(12, 9, 96.0)
+		_ok(absf(guard_model.position.x - center.x) < 0.01
+			and absf(guard_model.position.z - center.y) < 0.01,
+			"守军位置保持在格心")
 
 	# 手牌按槽位替换：同槽从 40 变 41，选中也留在槽位，不做本地洗牌。
 	main._on_hand_pressed(0)

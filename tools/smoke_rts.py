@@ -18,7 +18,11 @@ MAGIC = 0x4B46
 PROTOCOL_VERSION = 1
 SPEAR, ARCHER = 40, 41
 WELCOME, SNAPSHOT, ERROR, MAP, ACK = 101, 106, 108, 111, 144
-DEPLOY, EVOLVE, BUILD, START, END_TURN, MOVE = 105, 116, 123, 132, 141, 142
+DEPLOY, EVOLVE, BUILD, START, END_TURN, MOVE, ATTACK = 105, 116, 123, 132, 141, 142, 143
+GUARD_OWNER = -1
+SPEAR_DAMAGE = 160
+SMALL_INCOME, LARGE_INCOME = 1, 2
+SMALL_GUARDS, LARGE_GUARDS = 1, 2
 
 
 def require(condition, details):
@@ -127,9 +131,19 @@ def open_match(client):
     require(board["version"] == 1 and board["layout"] == "odd-r", "地图版本不正确")
     require(len(board["terrain"]) == board["cols"] * board["rows"], "地图格数不一致")
     require(len(board["bases"]) == 4 and len(board["sites"]) == 9, "基地或据点数量不正确")
+    sizes = [point["size"] for point in board["sites"]]
+    incomes = [point["income"] for point in board["sites"]]
+    require(sizes == ["small"] * 4 + ["large"] * 5, f"大小资源点分布不正确: {sizes}")
+    require(incomes == [SMALL_INCOME] * 4 + [LARGE_INCOME] * 5,
+            f"资源点收入契约不正确: {incomes}")
     require(board["alliances"][0] == 2 and sorted(board["alliances"]) == [0, 1, 2, 3],
             "选择的阵营颜色映射不正确")
     state = client.receive(SNAPSHOT, lambda state: state["active"] == 0)
+    guards = [unit for unit in state["units"] if unit["owner"] == GUARD_OWNER]
+    require(len(guards) == 14, f"初始守军数量不正确: {len(guards)}")
+    require([point["guards_remaining"] for point in state["sites"]]
+            == [SMALL_GUARDS] * 4 + [LARGE_GUARDS] * 5,
+            "快照里的守军剩余数不正确")
     require(sorted(state["order"]) == [0, 1, 2, 3], "先手顺序必须覆盖四家")
     require(len(state["rolls"]) >= 4 and all(
         1 <= roll["a"] <= 20 and 1 <= roll["b"] <= 20
@@ -161,6 +175,12 @@ def test_capture_and_evolution(client, site, spear):
     def state_of_site():
         return next(point for point in client.state["sites"] if point["id"] == site["id"])
 
+    def guards_at_site():
+        return [unit for unit in client.state["units"]
+                if unit["owner"] == GUARD_OWNER
+                and hex_distance(cell(unit), cell(site)) <= 1]
+
+    # 守军站在中心，先走到中心邻格（射程内）；中心格被守军占住，无法踏入。
     for _ in range(8):
         unit = client.squad(spear["id"])
         if hex_distance(cell(unit), cell(site)) <= 1:
@@ -174,12 +194,48 @@ def test_capture_and_evolution(client, site, spear):
         if hex_distance(cell(client.squad(unit["id"])), cell(site)) > 1:
             client.next_turn()
     else:
-        raise ValueError("测试兵团未能抵达争夺区")
+        raise ValueError("测试兵团未能抵达守军射程")
 
-    client.next_turn()
+    unit = client.squad(spear["id"])
+    require(hex_distance(cell(unit), cell(site)) <= 1, "测试兵团不在守军射程内")
+    require(unit["can_attack"], "抵达守军身边后本回合应该还能攻击")
+    blocked = state_of_site()
+    require(blocked["guards_remaining"] == 1,
+            f"小点中心应有一队中立长矛守军: {blocked}")
+    # 守军存活时区域受保护：不能开始占领。
+    require(blocked["capturer"] == -1 and blocked["progress"] == 0,
+            f"守军存活时不应开始占领: {blocked}")
+
+    # 600 血的守军需要 4 次普通攻击击败，每次伤害 160。守军只在本方结束回合时反击。
+    attacks = 0
+    for _ in range(12):
+        unit = client.squad(spear["id"])
+        guards = guards_at_site()
+        if not guards:
+            break
+        require(unit["can_attack"], "守军还活着但本回合不能攻击")
+        target = min(guards, key=lambda guard: (
+            hex_distance(cell(unit), cell(guard)), guard["id"]
+        ))
+        require(hex_distance(cell(unit), cell(target)) <= unit["range"], "守军不在射程内")
+        hp_before = target["hp"]
+        client.action(ATTACK, struct.pack(">Hhh", spear["id"], *cell(target)))
+        attacks += 1
+        survivors = [unit_state for unit_state in client.state["units"]
+                     if unit_state["id"] == target["id"]]
+        if survivors:
+            require(survivors[0]["hp"] == hp_before - SPEAR_DAMAGE,
+                    "守军没有走普通兵团伤害路径")
+        client.next_turn()
+
+    require(attacks >= 1, "没有对守军发起攻击")
+    require(not guards_at_site(), "守军未被清空")
+    require(state_of_site()["guards_remaining"] == 0, "快照未反映守军已清空")
+
+    # 清空当回合结束即开始原占领；下一次自己回合应看到进度 1。
     staged = state_of_site()
     require(staged["capturer"] == 0 and staged["progress"] == 1 and staged["owner"] != 0,
-            f"第一个本方回合不应夺取: {staged}")
+            f"清掉守军后第一个占领检查不正确: {staged}")
     client.next_turn()
     require(state_of_site()["owner"] == 0 and client.player()["territory"] == 2,
             "连续两次占领检查后未获得领地")

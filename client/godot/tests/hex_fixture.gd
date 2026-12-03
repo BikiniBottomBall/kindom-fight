@@ -13,11 +13,15 @@ const BASES := [
 	{"owner": 3, "q": 21, "r": 15, "max_hp": 1800},
 ]
 const SITES := [
-	{"id": 0, "q": 7, "r": 6}, {"id": 1, "q": 17, "r": 6},
-	{"id": 2, "q": 7, "r": 12}, {"id": 3, "q": 17, "r": 12},
-	{"id": 4, "q": 12, "r": 3}, {"id": 5, "q": 12, "r": 15},
-	{"id": 6, "q": 3, "r": 9}, {"id": 7, "q": 21, "r": 9},
-	{"id": 8, "q": 12, "r": 9},
+	{"id": 0, "q": 7, "r": 6, "size": "small", "income": 1},
+	{"id": 1, "q": 17, "r": 6, "size": "small", "income": 1},
+	{"id": 2, "q": 7, "r": 12, "size": "small", "income": 1},
+	{"id": 3, "q": 17, "r": 12, "size": "small", "income": 1},
+	{"id": 4, "q": 12, "r": 3, "size": "large", "income": 2},
+	{"id": 5, "q": 12, "r": 15, "size": "small", "income": 1},
+	{"id": 6, "q": 3, "r": 9, "size": "small", "income": 1},
+	{"id": 7, "q": 21, "r": 9, "size": "small", "income": 1},
+	{"id": 8, "q": 12, "r": 9, "size": "large", "income": 2},
 ]
 
 
@@ -114,13 +118,15 @@ static func base_snapshot(overrides := {}) -> Dictionary:
 	var sites := []
 	for index in 9:
 		sites.append({"id": index, "owner": -1, "capturer": -1,
-			"progress": 0, "contested": false})
+			"progress": 0, "contested": false, "guards_remaining": 0})
 	sites[0] = {"id": 0, "owner": 0, "capturer": -1, "progress": 0,
-		"contested": false}
+		"contested": false, "guards_remaining": 0}
 	sites[1] = {"id": 1, "owner": -1, "capturer": 1, "progress": 1,
-		"contested": false}
+		"contested": false, "guards_remaining": 0}
 	sites[2] = {"id": 2, "owner": -1, "capturer": 1, "progress": 1,
-		"contested": true}
+		"contested": true, "guards_remaining": 0}
+	sites[8] = {"id": 8, "owner": -1, "capturer": -1, "progress": 0,
+		"contested": false, "guards_remaining": 1}
 	var units := [
 		{"id": 1, "owner": 0, "card": 40, "form": 0, "q": 4, "r": 3,
 			"hp": 600, "max_hp": 600, "ap": 3, "max_ap": 3, "ready": true,
@@ -134,6 +140,10 @@ static func base_snapshot(overrides := {}) -> Dictionary:
 			"hp": 480, "max_hp": 480, "ap": 1, "max_ap": 3, "ready": true,
 			"can_attack": false, "range": 2, "damage": 120,
 			"moves": [[4, 4, 1]], "targets": []},
+		{"id": 4, "owner": -1, "card": 40, "form": 0, "q": 12, "r": 9,
+			"hp": 320, "max_hp": 320, "ap": 0, "max_ap": 0, "ready": true,
+			"can_attack": false, "range": 1, "damage": 80,
+			"moves": [], "targets": []},
 	]
 	var towers := [
 		{"id": 10, "owner": 0, "q": 7, "r": 6, "hp": 460, "max_hp": 460,

@@ -16,7 +16,6 @@ const TILE_HEIGHT := 9.0
 const TERRACE_COLOR := Color("#4d6158")
 const TERRACE_COLOR_ALT := Color("#566b60")
 const IMPASSABLE_COLOR := Color("#343b44")
-const NEUTRAL_SITE_COLOR := Color("#c1a1ee")
 const CONTEST_COLOR := Color("#ffad42")
 
 var _camera: Camera3D
@@ -178,35 +177,62 @@ func _rebuild_pieces(snap: Dictionary) -> void:
 	var map_bases: Array = _map_data.get("bases", [])
 	var map_sites: Array = _map_data.get("sites", [])
 	var alliances: Array = _map_data.get("alliances", [])
+	var occupied := {}
+	for unit in snap.get("units", []):
+		occupied[Vector2i(int(unit.q), int(unit.r))] = true
 	for base in map_bases:
-		_add_piece("base", int(base.owner), _color_for_seat(alliances, int(base.owner)),
-			Vector2i(int(base.q), int(base.r)), 1.35, true)
+		var base_owner := int(base.owner)
+		_add_piece("base", base_owner, _owner_index(alliances, base_owner),
+			Vector2i(int(base.q), int(base.r)), 1.35, true, base_owner)
 	for site in map_sites:
-		var site_state := _site_state(snap, int(site.id))
+		var site_state := HexRules.site_state(snap, int(site.id))
 		var owner := int(site_state.get("owner", -1))
-		var color := _color_for_seat(alliances, owner) if owner >= 0 else NEUTRAL_SITE_COLOR
-		_add_piece("node", 0, color, Vector2i(int(site.q), int(site.r)), 1.45, true)
+		var kind := site_model_kind(site)
+		var cell := Vector2i(int(site.q), int(site.r))
+		var marker := _add_piece("node", kind, _owner_index(alliances, owner),
+			cell, 1.45, true, owner)
+		if occupied.has(cell):
+			# 同一格有兵团时据点标记缩小并偏向镜头远侧，避免高塔冠遮住单位。
+			var shrink := 0.50 if kind == 1 else 0.75
+			var far := 50.0 if kind == 1 else 28.0
+			marker.scale *= shrink
+			marker.position.z -= far
 	for tower in snap.get("towers", []):
 		var ready := bool(tower.ready)
-		var model := _add_piece("tower", 1, _color_for_seat(alliances, int(tower.owner)),
-			Vector2i(int(tower.q), int(tower.r)), 1.7, true)
+		var tower_owner := int(tower.owner)
+		var model := _add_piece("tower", 1, _owner_index(alliances, tower_owner),
+			Vector2i(int(tower.q), int(tower.r)), 1.7, true, tower_owner)
 		if not ready:
 			model.scale = Vector3(1.0, 0.52, 1.0)
 	for unit in snap.get("units", []):
 		var kind := 2 if int(unit.card) == HexRules.CARD_ARCHER else 1
-		var model := _add_piece("unit", kind, _color_for_seat(alliances, int(unit.owner)),
-			Vector2i(int(unit.q), int(unit.r)), 2.1, false)
-		# 已部署兵团保留自己的养成形态：脚下一圈分支色，便于和卡面区分。
-		var form := int(unit.form)
-		if form > 0:
-			_add_form_disk(model, HexRules.branch_by_id(form))
+		var owner := int(unit.owner)
+		var color_index := Models.GUARD_INDEX if owner < 0 else _owner_index(alliances, owner)
+		var model := _add_piece("unit", kind, color_index,
+			Vector2i(int(unit.q), int(unit.r)), 2.1, false, owner)
+		if owner < 0:
+			# 中立守军：骨色模型 + 脚下一圈骨色，和淡紫据点/四色阵营区分。
+			_add_color_disk(model, HexRules.GUARD_COLOR)
+		else:
+			# 已部署兵团保留自己的养成形态：脚下一圈分支色，便于和卡面区分。
+			var form := int(unit.form)
+			if form > 0:
+				_add_form_disk(model, HexRules.branch_by_id(form))
 		# 站点/塔/核心共用格心时把兵团抬高一点，避免模型互相穿模。
 		if _has_structure_at(Vector2i(int(unit.q), int(unit.r))):
 			model.position.y += 16.0
 
 
+## 0 = 小资源点（矮宽簇），1 = 大资源点（高塔冠）。缺省旧协议按小点。
+func site_model_kind(map_site: Dictionary) -> int:
+	return 1 if HexRules.site_size(map_site) == "large" else 0
+
+
 func _add_form_disk(parent: Node3D, branch: Dictionary) -> void:
-	var tint := Color(str(branch.get("tint", "#ffffff")))
+	_add_color_disk(parent, Color(str(branch.get("tint", "#ffffff"))))
+
+
+func _add_color_disk(parent: Node3D, tint: Color) -> void:
 	var mesh := CylinderMesh.new()
 	mesh.top_radius = 30.0
 	mesh.bottom_radius = 30.0
@@ -234,10 +260,13 @@ func _has_structure_at(cell: Vector2i) -> bool:
 	return false
 
 
-func _add_piece(category: String, kind: int, color_index: Color,
-		cell: Vector2i, model_scale: float, shadows: bool) -> MeshInstance3D:
+func _add_piece(category: String, kind: int, color_index: int,
+		cell: Vector2i, model_scale: float, shadows: bool, seat := -1) -> MeshInstance3D:
 	var instance := MeshInstance3D.new()
-	instance.mesh = _model(category, kind, _faction_index(color_index))
+	instance.mesh = _model(category, kind, color_index)
+	instance.set_meta("category", category)
+	instance.set_meta("owner", seat)
+	instance.set_meta("cell", cell)
 	var point := HexRules.hex_to_world(cell.x, cell.y, _hex_size)
 	instance.position = Vector3(point.x, 0.0, point.y)
 	instance.scale = Vector3.ONE * model_scale
@@ -246,6 +275,18 @@ func _add_piece(category: String, kind: int, color_index: Color,
 		else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_piece_root.add_child(instance)
 	return instance
+
+
+## 座位 → 模型用的 FACTION_COLORS 下标；中立（-1）保留中性色。
+## alliances 本身就是席位→阵营下标，直接取值；席位/阵营越界回退 0（旧行为）。
+func _owner_index(alliances: Array, seat: int) -> int:
+	if seat < 0:
+		return -1
+	if seat < alliances.size():
+		var faction := int(alliances[seat])
+		if faction >= 0 and faction < HexRules.FACTION_COLORS.size():
+			return faction
+	return 0
 
 
 var _models: RefCounted
@@ -257,30 +298,10 @@ func _model(category: String, kind: int, owner_index: int) -> ArrayMesh:
 	return _models.get_model(category, kind, owner_index)
 
 
-func _site_state(snap: Dictionary, site_id: int) -> Dictionary:
-	for site in snap.get("sites", []):
-		if int(site.id) == site_id:
-			return site
-	return {}
-
-
 func _color_for_seat(alliances: Array, seat: int) -> Color:
 	if seat >= 0 and seat < alliances.size():
 		return HexRules.faction_color(int(alliances[seat]))
-	return Color("#c1a1ee")
-
-
-func _faction_index(color: Color) -> int:
-	var best := 0
-	var best_distance := INF
-	for i in HexRules.FACTION_COLORS.size():
-		var candidate: Color = HexRules.FACTION_COLORS[i]
-		var distance: float = absf(candidate.r - color.r) + absf(candidate.g - color.g) \
-			+ absf(candidate.b - color.b)
-		if distance < best_distance:
-			best = i
-			best_distance = distance
-	return best
+	return HexRules.NEUTRAL_COLOR
 
 
 # ---------------------------------------------------------------- 领地/高亮
