@@ -100,7 +100,7 @@ std::string encode_welcome(const std::string& build_stamp, int ai_players, int h
 
 std::string encode_map_json(const HexMatch& match) {
     std::string out;
-    out.reserve(4096);
+    out.reserve(8192);
     out += "{\"version\":1,\"cols\":";
     out += std::to_string(match.map().cols);
     out += ",\"rows\":";
@@ -109,9 +109,41 @@ std::string encode_map_json(const HexMatch& match) {
     const std::vector<std::uint8_t>& terrain = match.map().terrain;
     for (std::size_t i = 0; i < terrain.size(); ++i) {
         if (i != 0) out += ',';
-        out += terrain[i] == 0 ? '0' : '1';
+        out += std::to_string(terrain[i]);
     }
-    out += "],\"bases\":[";
+    out += "],\"terrain_rotation\":[";
+    const std::vector<std::uint8_t>& rotations = match.map().terrain_rotation;
+    for (std::size_t i = 0; i < terrain.size(); ++i) {
+        if (i != 0) out += ',';
+        out += std::to_string(i < rotations.size() ? rotations[i] % 6 : 0);
+    }
+    // 定稿规则对象：客户端允许旧地图缺 rules，旧规则只作旧服务器回退。
+    out += "],\"rules\":{\"attack_cost\":";
+    out += std::to_string(kHexAttackCost);
+    out += ",\"capture_checks\":";
+    out += std::to_string(kHexCaptureChecks);
+    out += ",\"passive_territory\":";
+    out += std::to_string(kHexPassiveTerritory);
+    out += ",\"passive_earned\":";
+    out += std::to_string(kHexPassiveEarned);
+    out += ",\"evolution_territory\":";
+    out += std::to_string(kHexEvolutionTerritory);
+    out += ",\"evolution_earned\":";
+    out += std::to_string(kHexEvolutionEarned);
+    out += ",\"evolution_cost\":";
+    out += std::to_string(kHexEvolutionCost);
+    out += ",\"arrow_cost\":";
+    out += std::to_string(kHexArrowCost);
+    out += ",\"card_costs\":{\"40\":";
+    out += std::to_string(hex_card_cost(kHexCardSpear));
+    out += ",\"41\":";
+    out += std::to_string(hex_card_cost(kHexCardArcher));
+    out += "},\"terrain_costs\":[";
+    for (std::size_t i = 0; i < kHexTerrainCosts.size(); ++i) {
+        if (i != 0) out += ',';
+        out += std::to_string(kHexTerrainCosts[i]);
+    }
+    out += "]},\"bases\":[";
     for (int seat = 0; seat < kHexPlayers; ++seat) {
         if (seat != 0) out += ',';
         const HexPlayer& player = match.player(seat);

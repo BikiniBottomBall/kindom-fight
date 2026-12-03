@@ -1,9 +1,9 @@
-# Hex 战场的 3D 表现：真正的尖顶六边形地块、45° 正交相机、程序化模型。
+# Hex 战场的 3D 表现：服务端地形 GLB、45° 正交相机、程序化单位模型。
 #
 # 服务端只给 odd-r 坐标与状态；这里把它们放到世界平面：
 #   q 列 + 奇数行右移半格，行距 1.5*size，列距 sqrt(3)*size。
-# 点击拾取用 Camera3D 的射线打到 y=0 平面，再走同一套 world_to_hex ——
-# 所以画出来的格子和点到的格子不会漂移。
+# 地形由八种 GLB 直接经 GLTFDocument 导入（不依赖 .godot 导入缓存），
+# 每种地形只解析一次并缓存，按格用 MultiMesh 批渲染。
 extends Node3D
 
 const Models = preload("res://scripts/battle_models.gd")
@@ -12,10 +12,19 @@ const PITCH := PI / 4.0
 const CAMERA_HEIGHT := 2400.0
 const HEX_SIZE := 96.0
 const TILE_HEIGHT := 9.0
-
-const TERRACE_COLOR := Color("#4d6158")
-const TERRACE_COLOR_ALT := Color("#566b60")
-const IMPASSABLE_COLOR := Color("#343b44")
+const TERRAIN_DIR := "res://assets/hex_terrain"
+const TERRAIN_FILES := ["plain", "rock", "forest", "highland",
+	"river", "lake", "bridge", "ford"]
+# GLB 横向外接半径为 1（Blender 单位）；缩放到现有六角格真实半径。
+const TERRAIN_HORIZONTAL_SCALE := 0.995
+# 只压高度、不压横截面：保留 45° 立体轮廓，又不会让树冠高过兵团。
+const TERRAIN_VERTICAL_SCALE := 0.5
+# 可站立面高度（Blender 单位）：树冠/礁石顶部不参与托高，桥面取木桥面。
+const TERRAIN_WALK_HEIGHT := [0.07, 0.95, 0.06, 0.47, 0.09, 0.105, 0.36, 0.13]
+const TERRAIN_FALLBACK_COLORS := [
+	Color("#6f9257"), Color("#6f7774"), Color("#38623f"), Color("#8a9a5b"),
+	Color("#4e9aa8"), Color("#2f6d8c"), Color("#8a5a36"), Color("#b8a878"),
+]
 const CONTEST_COLOR := Color("#ffad42")
 
 var _camera: Camera3D
@@ -35,7 +44,7 @@ var _ownership_key := ""
 var _highlight_key := ""
 var _terrain_material: StandardMaterial3D
 var _overlay_material: StandardMaterial3D
-var _hex_mesh: ArrayMesh
+var _terrain_cache: Dictionary = {}
 var _flat_mesh: ArrayMesh
 
 
@@ -44,7 +53,6 @@ func _ready() -> void:
 	add_child(_piece_root)
 	add_child(_overlay_root)
 	_build_camera_and_light()
-	_hex_mesh = _make_hex_prism(_hex_size * 0.94, TILE_HEIGHT)
 	_flat_mesh = _make_flat_hex(_hex_size * 0.86)
 
 
@@ -78,7 +86,7 @@ func _build_camera_and_light() -> void:
 
 	_terrain_material = StandardMaterial3D.new()
 	_terrain_material.vertex_color_use_as_albedo = true
-	_terrain_material.roughness = 0.95
+	_terrain_material.roughness = 0.94
 	_terrain_material.cull_mode = BaseMaterial3D.CULL_DISABLED
 	_terrain_material.shading_mode = BaseMaterial3D.SHADING_MODE_PER_PIXEL
 
@@ -109,7 +117,6 @@ func set_map(map_data: Dictionary) -> void:
 	if _cols <= 0 or _rows <= 0:
 		return
 
-	_hex_mesh = _make_hex_prism(_hex_size * 0.94, TILE_HEIGHT)
 	_flat_mesh = _make_flat_hex(_hex_size * 0.86)
 
 	var min_x := -_hex_size * sqrt(3.0) * 0.5
@@ -132,39 +139,185 @@ func set_map(map_data: Dictionary) -> void:
 	slab_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_terrain_root.add_child(slab_instance)
 
-	var terrain: Array = _map_data.get("terrain", [])
-	var batch := MultiMesh.new()
-	batch.transform_format = MultiMesh.TRANSFORM_3D
-	batch.use_colors = true
-	batch.mesh = _hex_mesh
-	batch.instance_count = _cols * _rows
-	for row in _rows:
-		for col in _cols:
-			var index := row * _cols + col
-			var center := HexRules.hex_to_world(col, row, _hex_size)
-			var blocked := int(terrain[index]) != 0
-			var top := 14.0 if blocked else 0.0
-			var basis := Basis().scaled(Vector3(1.0, 1.45 if blocked else 1.0, 1.0))
-			batch.set_instance_transform(index, Transform3D(
-				basis, Vector3(center.x, top, center.y)))
-			var color := _terrain_tint(col, row, blocked)
-			batch.set_instance_color(index, color)
-	var terrain_instance := MultiMeshInstance3D.new()
-	terrain_instance.multimesh = batch
-	terrain_instance.material_override = _terrain_material
-	terrain_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	_terrain_root.add_child(terrain_instance)
-
+	_build_terrain()
 	_sync_ownership({})
 	_sync_highlights({})
 
 
-func _terrain_tint(col: int, row: int, blocked: bool) -> Color:
-	if blocked:
-		return IMPASSABLE_COLOR * (0.9 + float((col * 13 + row * 7) % 11) * 0.014)
-	var mix_value := float((col * 29 + row * 47 + col * row * 3) % 17) / 17.0
-	var color := TERRACE_COLOR.lerp(TERRACE_COLOR_ALT, mix_value)
-	return color * (0.94 + mix_value * 0.08)
+## 内层尺寸必须避开 60° 旋转后的格间缝隙；同一 GLB 只解析一次。
+func _build_terrain() -> void:
+	var terrain: Array = _map_data.get("terrain", [])
+	var buckets := {}
+	for kind in range(8):
+		buckets[kind] = []
+	for row in _rows:
+		for col in _cols:
+			var index := row * _cols + col
+			if index >= terrain.size():
+				continue
+			var kind := int(terrain[index])
+			if kind < 0 or kind > 7:
+				continue
+			buckets[kind].append({"cell": Vector2i(col, row),
+				"rotation": HexRules.terrain_rotation(_map_data, col, row)})
+	for kind in range(8):
+		var cells: Array = buckets[kind]
+		if cells.is_empty():
+			continue
+		var mesh := _terrain_mesh(kind)
+		if mesh == null:
+			continue
+		var batch := MultiMesh.new()
+		batch.transform_format = MultiMesh.TRANSFORM_3D
+		batch.mesh = mesh
+		batch.instance_count = cells.size()
+		for index in cells.size():
+			var entry: Dictionary = cells[index]
+			batch.set_instance_transform(index,
+				terrain_instance_transform(entry.cell))
+		var instance := MultiMeshInstance3D.new()
+		instance.multimesh = batch
+		instance.material_override = _terrain_material
+		instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		_terrain_root.add_child(instance)
+
+
+## 格的 GLB 实例变换：横向按真实六角半径，纵向压高度，rotation 每步绕 +Y 60°。
+func terrain_instance_transform(cell: Vector2i) -> Transform3D:
+	var center := HexRules.hex_to_world(cell.x, cell.y, _hex_size)
+	var rotation := HexRules.terrain_rotation(_map_data, cell.x, cell.y)
+	var basis := Basis(Vector3.UP, float(rotation) * PI / 3.0).scaled(
+		Vector3(_hex_size * TERRAIN_HORIZONTAL_SCALE,
+			_hex_size * TERRAIN_VERTICAL_SCALE,
+			_hex_size * TERRAIN_HORIZONTAL_SCALE))
+	return Transform3D(basis, Vector3(center.x, 0.0, center.y))
+
+
+func _terrain_mesh(kind: int) -> ArrayMesh:
+	if _terrain_cache.has(kind):
+		return _terrain_cache[kind]
+	var mesh := _load_glb_terrain(kind)
+	if mesh == null:
+		push_warning("[hex] 地形 GLB 不可用，改用程序化色块：%s" % TERRAIN_FILES[kind])
+		mesh = _fallback_terrain(kind)
+	_terrain_cache[kind] = mesh
+	return mesh
+
+
+## 直接读 GLB，不经过编辑器导入缓存 —— 干净客户端的 .godot 为空时也能显示。
+func _load_glb_terrain(kind: int) -> ArrayMesh:
+	var path := "%s/%s.glb" % [TERRAIN_DIR, TERRAIN_FILES[kind]]
+	var document := GLTFDocument.new()
+	var state := GLTFState.new()
+	var error := document.append_from_file(ProjectSettings.globalize_path(path), state)
+	if error != OK:
+		push_warning("[hex] GLTFDocument 读取 %s 失败：err=%d" % [path, error])
+		return null
+	var scene := document.generate_scene(state)
+	if scene == null:
+		return null
+	var merged := _merge_terrain_scene(scene)
+	scene.free()
+	return merged
+
+
+func _merge_terrain_scene(scene: Node) -> ArrayMesh:
+	var vertices := []
+	var normals := []
+	var colors := []
+	_collect_terrain_meshes(scene, Transform3D.IDENTITY, vertices, normals, colors)
+	if vertices.is_empty():
+		return null
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = PackedVector3Array(vertices)
+	arrays[Mesh.ARRAY_NORMAL] = PackedVector3Array(normals)
+	arrays[Mesh.ARRAY_COLOR] = PackedColorArray(colors)
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	mesh.surface_set_material(0, _terrain_material)
+	return mesh
+
+
+func _collect_terrain_meshes(node: Node, parent: Transform3D,
+		vertices: Array, normals: Array, colors: Array) -> void:
+	var local := parent
+	if node is Node3D:
+		local = parent * (node as Node3D).transform
+	if node is MeshInstance3D and node.mesh != null:
+		var mesh: ArrayMesh = node.mesh
+		var normal_basis := local.basis.inverse().transposed()
+		for surface in mesh.get_surface_count():
+			var arrays := mesh.surface_get_arrays(surface)
+			var source_vertices: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+			var source_normals = arrays[Mesh.ARRAY_NORMAL]
+			var source_colors = arrays[Mesh.ARRAY_COLOR]
+			var indices = arrays[Mesh.ARRAY_INDEX]
+			var material := mesh.surface_get_material(surface)
+			var tint := Color(0.7, 0.7, 0.7)
+			if material is StandardMaterial3D:
+				tint = (material as StandardMaterial3D).albedo_color
+			# glTF 材质色是 sRGB；顶点色进着色器按线性值处理，必须转换，
+			# 否则草地/水面会发荧光、和平地覆盖色混在一起。
+			tint = tint.srgb_to_linear()
+			var count := source_vertices.size()
+			var has_color: bool = source_colors != null and source_colors.size() == count
+			if indices == null or (indices as PackedInt32Array).is_empty():
+				for index in count:
+					var color := tint
+					if has_color:
+						color *= source_colors[index]
+					vertices.append(local * source_vertices[index])
+					var normal := Vector3.UP
+					if source_normals != null and source_normals.size() == count:
+						normal = (normal_basis * source_normals[index]).normalized()
+					normals.append(normal)
+					colors.append(color)
+			else:
+				for index in indices:
+					var color := tint
+					if has_color:
+						color *= source_colors[index]
+					vertices.append(local * source_vertices[index])
+					var normal := Vector3.UP
+					if source_normals != null and source_normals.size() == count:
+						normal = (normal_basis * source_normals[index]).normalized()
+					normals.append(normal)
+					colors.append(color)
+	for child in node.get_children():
+		_collect_terrain_meshes(child, local, vertices, normals, colors)
+
+
+func _fallback_terrain(kind: int) -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	# 与 GLB 同一模型单位：半径 1、高度按可站立面；实例变换再统一缩放。
+	var radius := 1.0
+	var height := float(TERRAIN_WALK_HEIGHT[kind])
+	var top: Array[Vector3] = []
+	for i in 6:
+		var angle := PI / 6.0 + PI / 3.0 * float(i)
+		top.append(Vector3(cos(angle) * radius, height, sin(angle) * radius))
+	var color := Color(TERRAIN_FALLBACK_COLORS[kind]).srgb_to_linear()
+	for i in 6:
+		st.set_color(color)
+		st.set_normal(Vector3.UP)
+		st.add_vertex(Vector3.ZERO)
+		st.add_vertex(top[i])
+		st.add_vertex(top[(i + 1) % 6])
+	var mesh := st.commit()
+	if mesh != null:
+		mesh.surface_set_material(0, _terrain_material)
+	return mesh
+
+
+## 格子的可站立面高度：单位、建筑、格标、hover 与高亮都用它统一托高。
+func surface_height_at(q: int, r: int) -> float:
+	if _map_data.is_empty():
+		return 0.0
+	var kind := HexRules.terrain_at(_map_data, q, r)
+	var index := clampi(kind, 0, TERRAIN_WALK_HEIGHT.size() - 1)
+	return float(TERRAIN_WALK_HEIGHT[index]) * _hex_size * TERRAIN_VERTICAL_SCALE + 0.6
 
 
 func set_snapshot(snap: Dictionary) -> void:
@@ -268,7 +421,7 @@ func _add_piece(category: String, kind: int, color_index: int,
 	instance.set_meta("owner", seat)
 	instance.set_meta("cell", cell)
 	var point := HexRules.hex_to_world(cell.x, cell.y, _hex_size)
-	instance.position = Vector3(point.x, 0.0, point.y)
+	instance.position = Vector3(point.x, surface_height_at(cell.x, cell.y), point.y)
 	instance.scale = Vector3.ONE * model_scale
 	instance.rotation.y = PI
 	instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if shadows \
@@ -352,7 +505,7 @@ func _sync_ownership(snap: Dictionary) -> void:
 
 func _walkable(cell: Vector2i) -> bool:
 	return HexRules.in_bounds(_map_data, cell.x, cell.y) \
-		and HexRules.terrain_at(_map_data, cell.x, cell.y) == 0
+		and HexRules.terrain_passable(_map_data, cell.x, cell.y)
 
 
 func _find_map_site(site_id: int) -> Dictionary:
@@ -364,9 +517,6 @@ func _find_map_site(site_id: int) -> Dictionary:
 
 func set_overlays(data: Dictionary) -> void:
 	var cells := {}
-	var range_cells: Array = data.get("range", [])
-	for cell: Vector2i in range_cells:
-		cells[HexRules.key(cell.x, cell.y)] = Color(1.0, 0.7, 0.25, 0.16)
 	for cell: Vector2i in data.get("deploy", []):
 		cells[HexRules.key(cell.x, cell.y)] = Color(0.24, 1.0, 0.55, 0.32)
 	for cell: Vector2i in data.get("build", []):
@@ -424,13 +574,13 @@ func _rebuild_flat_multimesh(cells: Dictionary, ownership: bool) -> void:
 	keys.sort()
 	var batch := instance.multimesh
 	batch.instance_count = keys.size()
-	var height := 1.2 if ownership else 2.4
 	for index in keys.size():
 		var key: String = keys[index]
 		var parts := key.split(":")
 		var q := int(parts[0])
 		var r := int(parts[1])
 		var point := HexRules.hex_to_world(q, r, _hex_size)
+		var height := surface_height_at(q, r) + (0.8 if ownership else 1.6)
 		batch.set_instance_transform(index,
 			Transform3D(Basis(), Vector3(point.x, height, point.y)))
 		batch.set_instance_color(index, cells[key])
@@ -488,28 +638,6 @@ func fit_size(view_size: Vector2) -> float:
 
 
 # ---------------------------------------------------------------- 网格
-
-func _make_hex_prism(radius: float, height: float) -> ArrayMesh:
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var top: Array[Vector3] = []
-	for i in 6:
-		var angle := PI / 6.0 + PI / 3.0 * float(i)
-		top.append(Vector3(cos(angle) * radius, 0.0, sin(angle) * radius))
-	var bottom: Array[Vector3] = []
-	for vertex in top:
-		bottom.append(vertex + Vector3(0.0, -height, 0.0))
-	var center_top := Vector3.ZERO
-	var center_bottom := Vector3(0.0, -height, 0.0)
-	for i in 6:
-		_add_triangle(st, center_top, top[i], top[(i + 1) % 6], Vector3.UP)
-		var mid_angle := PI / 6.0 + PI / 3.0 * (float(i) + 0.5)
-		var normal := Vector3(cos(mid_angle), 0.0, sin(mid_angle))
-		_add_triangle(st, top[i], bottom[i], top[(i + 1) % 6], normal)
-		_add_triangle(st, top[(i + 1) % 6], bottom[i], bottom[(i + 1) % 6], normal)
-		_add_triangle(st, center_bottom, bottom[(i + 1) % 6], bottom[i], Vector3.DOWN)
-	return st.commit()
-
 
 func _make_flat_hex(radius: float) -> ArrayMesh:
 	var st := SurfaceTool.new()

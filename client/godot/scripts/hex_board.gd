@@ -115,7 +115,13 @@ func world_to_screen(point: Vector2, height := 0.0) -> Vector2:
 	return _battle.project(point, height) + VIEW_RECT.position
 
 
+## 单位/格标/hover/高亮统一使用该格的可站立面高度，避免埋进 GLB 地形。
+func cell_surface(cell: Vector2i) -> float:
+	return _battle.surface_height_at(cell.x, cell.y) if _battle != null else 0.0
+
+
 ## 屏幕坐标 → odd-r 格子。越界/射线未命中返回 (-1,-1)。
+## 抬高的地块会遮挡 y=0 射线落点，因此在候选邻格里再按抬高后的顶面多边形择高。
 func hex_at_screen(point: Vector2) -> Vector2i:
 	var world := screen_to_world(point)
 	if not is_finite(world.x):
@@ -123,7 +129,29 @@ func hex_at_screen(point: Vector2) -> Vector2i:
 	var cell := HexRules.world_to_hex(world, HEX_SIZE)
 	if not HexRules.in_bounds(map_data, cell.x, cell.y):
 		return Vector2i(-1, -1)
-	return cell
+	if _battle == null:
+		return cell
+	var best := Vector2i(-1, -1)
+	var best_height := -INF
+	var best_distance := INF
+	for candidate in HexRules.cells_within(cell.x, cell.y, 1):
+		if not HexRules.in_bounds(map_data, candidate.x, candidate.y):
+			continue
+		var surface := cell_surface(candidate)
+		var polygon := PackedVector2Array()
+		for corner in HexRules.hex_corners(candidate.x, candidate.y, HEX_SIZE):
+			polygon.append(world_to_screen(corner, surface))
+		if not Geometry2D.is_point_in_polygon(point, polygon):
+			continue
+		var center_screen := world_to_screen(
+			HexRules.hex_to_world(candidate.x, candidate.y, HEX_SIZE), surface)
+		var distance := point.distance_squared_to(center_screen)
+		if surface > best_height + 0.01 \
+				or (absf(surface - best_height) <= 0.01 and distance < best_distance):
+			best = candidate
+			best_height = surface
+			best_distance = distance
+	return best if best.x >= 0 else cell
 
 
 func hex_center(cell: Vector2i) -> Vector2:
@@ -197,9 +225,8 @@ func _draw() -> void:
 func _draw_overlays() -> void:
 	if _overlays.is_empty():
 		return
-	var order := ["range", "deploy", "build", "moves", "targets", "selected"]
+	var order := ["deploy", "build", "moves", "targets", "selected"]
 	var colors := {
-		"range": Color(1.0, 0.66, 0.18, 0.14),
 		"deploy": Color(0.23, 1.0, 0.54, 0.25),
 		"build": Color(0.42, 1.0, 0.30, 0.28),
 		"moves": Color(0.20, 1.0, 0.48, 0.42),
@@ -212,25 +239,44 @@ func _draw_overlays() -> void:
 		for cell: Vector2i in _overlays[kind]:
 			if not HexRules.in_bounds(map_data, cell.x, cell.y):
 				continue
+			var surface := cell_surface(cell)
 			var center := HexRules.hex_to_world(cell.x, cell.y, HEX_SIZE)
-			if not VIEW_RECT.has_point(world_to_screen(center)):
+			if not VIEW_RECT.has_point(world_to_screen(center, surface)):
 				continue
 			var polygon := PackedVector2Array()
 			for corner in HexRules.hex_corners(cell.x, cell.y, HEX_SIZE * 0.90):
-				polygon.append(world_to_screen(corner))
+				polygon.append(world_to_screen(corner, surface + 0.8))
 			if polygon.size() < 3:
 				continue
 			draw_colored_polygon(polygon, colors[kind])
-			if kind != "range":
-				var outline := polygon.duplicate()
-				outline.append(outline[0])
-				draw_polyline(outline, Color(colors[kind], 0.95), 1.6, true)
+			var outline := polygon.duplicate()
+			outline.append(outline[0])
+			draw_polyline(outline, Color(colors[kind], 0.95), 1.6, true)
+			if kind == "moves":
+				var costs: Dictionary = _overlays.get("move_costs", {})
+				var cost := int(costs.get(HexRules.key(cell.x, cell.y), 0))
+				if cost > 0:
+					_draw_move_cost(world_to_screen(center, surface + 0.8), cost)
+
+
+func _draw_move_cost(center: Vector2, cost: int) -> void:
+	if font == null:
+		return
+	var text := "%d" % cost
+	var font_size := 11
+	var width := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
+	var origin := center - Vector2(width * 0.5, 0)
+	draw_rect(Rect2(origin - Vector2(6, 8), Vector2(width + 12, 16)),
+		Color("#0d2117dd"))
+	draw_string(font, origin, text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size,
+		Color("#eaffd9"))
 
 
 func _draw_hover() -> void:
+	var surface := cell_surface(hover_hex)
 	var corners := PackedVector2Array()
 	for corner in HexRules.hex_corners(hover_hex.x, hover_hex.y, HEX_SIZE):
-		corners.append(world_to_screen(corner))
+		corners.append(world_to_screen(corner, surface + 0.8))
 	if corners.size() > 0:
 		corners.append(corners[0])
 		draw_polyline(corners, Color(0.86, 0.96, 1.0, 0.85), 2.2, true)
@@ -240,14 +286,14 @@ func _draw_labels() -> void:
 	if font == null or map_data.is_empty():
 		return
 	var alliances: Array = map_data.get("alliances", [])
-	var terrain: Array = map_data.get("terrain", [])
 	for base in map_data.get("bases", []):
 		var owner := int(base.owner)
 		var player := HexRules.player_of(snapshot, owner)
 		var hp := int(player.get("hp", 0))
 		var maximum := int(player.get("max_hp", int(base.max_hp)))
 		var center := HexRules.hex_to_world(int(base.q), int(base.r), HEX_SIZE)
-		var screen := world_to_screen(center, 150.0)
+		var base_surface := cell_surface(Vector2i(int(base.q), int(base.r)))
+		var screen := world_to_screen(center, 150.0 + base_surface)
 		var color := HexRules.seat_color(map_data, owner)
 		if hp <= 0:
 			color = Color("#69737c")
@@ -260,9 +306,11 @@ func _draw_labels() -> void:
 		var state := HexRules.site_state(snapshot, site_id)
 		var cell := Vector2i(int(site.q), int(site.r))
 		var center := HexRules.hex_to_world(cell.x, cell.y, HEX_SIZE)
+		var surface := cell_surface(cell)
 		var owner := int(state.get("owner", -1))
 		var capturer := int(state.get("capturer", -1))
 		var progress := int(state.get("progress", 0))
+		var capture_checks := HexRules.capture_checks(map_data)
 		var contested := bool(state.get("contested", false))
 		var guards := HexRules.site_guards(state)
 		var income := HexRules.site_income(site)
@@ -273,9 +321,10 @@ func _draw_labels() -> void:
 		var label_at: Vector2
 		if occupied or HexRules.site_size(site) == "large":
 			# 大点塔冠高、或有兵团同格时，标签落到格子下方，别盖住模型/兵团。
-			label_at = world_to_screen(center) + Vector2(0, 22)
+			label_at = world_to_screen(center, surface) + Vector2(0, 22)
 		else:
-			label_at = world_to_screen(center, 55.0 if active or hovered else 34.0)
+			label_at = world_to_screen(center,
+				surface + (55.0 if active or hovered else 34.0))
 		if hovered:
 			_label(label_at, "S%d %s · 收入 +%d · 守军 %d · %s" % [
 					site_id, HexRules.site_size_label(site), income, guards,
@@ -289,8 +338,8 @@ func _draw_labels() -> void:
 				Color("#d8ccff"), 10)
 		if not active and not hovered:
 			continue
-		var screen := world_to_screen(center)
-		var ring_radius := _screen_radius(center, HEX_SIZE * HexRules.SITE_RADIUS_PX)
+		var screen := world_to_screen(center, surface)
+		var ring_radius := _screen_radius(center, HEX_SIZE * HexRules.SITE_RADIUS_PX, surface)
 		if ring_radius > 1.0:
 			if owner >= 0:
 				draw_arc(screen, ring_radius, 0.0, TAU, 40,
@@ -299,7 +348,7 @@ func _draw_labels() -> void:
 				draw_arc(screen, ring_radius, 0.0, TAU, 40,
 					Color(HexRules.NEUTRAL_COLOR, 0.8), 2.4, true)
 			if capturer >= 0 and progress > 0:
-				var fraction := clampf(float(progress) / 2.0, 0.0, 1.0)
+				var fraction := clampf(float(progress) / float(capture_checks), 0.0, 1.0)
 				draw_arc(screen, ring_radius + 5.0, -PI * 0.5,
 					-PI * 0.5 + TAU * fraction, 40,
 					HexRules.seat_color(map_data, capturer), 4.0, true)
@@ -310,22 +359,24 @@ func _draw_labels() -> void:
 						8, Color("#ffb35c"), 4.0, true)
 	for tower in snapshot.get("towers", []):
 		var center := HexRules.hex_to_world(int(tower.q), int(tower.r), HEX_SIZE)
+		var tower_cell := Vector2i(int(tower.q), int(tower.r))
 		var color := HexRules.seat_color(map_data, int(tower.owner))
-		var hovered := hover_hex == Vector2i(int(tower.q), int(tower.r))
+		var hovered := hover_hex == tower_cell
 		if hovered or not bool(tower.ready):
-			var screen := world_to_screen(center, 92.0)
+			var screen := world_to_screen(center, 92.0 + cell_surface(tower_cell))
 			var caption := ("箭塔 就绪 · 射程 %d" % int(tower.range)) \
 				if bool(tower.ready) else "箭塔 施工中"
 			_label(screen, caption, color.lightened(0.24), 11)
 			_label_bar(screen + Vector2(0, 5), 62, int(tower.hp), int(tower.max_hp), color)
 	for unit in snapshot.get("units", []):
 		var center := HexRules.hex_to_world(int(unit.q), int(unit.r), HEX_SIZE)
-		var screen := world_to_screen(center, 72.0)
+		var unit_cell := Vector2i(int(unit.q), int(unit.r))
+		var screen := world_to_screen(center, 72.0 + cell_surface(unit_cell))
 		var owner := int(unit.owner)
 		var neutral := HexRules.is_neutral_owner(owner)
 		var color := HexRules.unit_color(map_data, owner)
 		var id := int(unit.id)
-		var show_name := id == selected_unit_id or hover_hex == Vector2i(int(unit.q), int(unit.r))
+		var show_name := id == selected_unit_id or hover_hex == unit_cell
 		if show_name:
 			var form := int(unit.form)
 			var unit_name := HexRules.form_name(form) if form > 0 \
@@ -336,10 +387,13 @@ func _draw_labels() -> void:
 			_label(screen + Vector2(0, -10), name, color.lightened(0.3), 11)
 		_label_bar(screen, 46, int(unit.hp), int(unit.max_hp), color)
 	if hover_hex.x >= 0:
-		var index := hover_hex.y * int(map_data.get("cols", 0)) + hover_hex.x
-		if index >= 0 and index < terrain.size() and int(terrain[index]) != 0:
-			_label(world_to_screen(HexRules.hex_to_world(hover_hex.x, hover_hex.y, HEX_SIZE))
-				+ Vector2(0, -20), "不可通行", Color("#ffb0a0"), 12)
+		var hover_terrain := HexRules.terrain_at(map_data, hover_hex.x, hover_hex.y)
+		if map_data.has("terrain") and hover_terrain != HexRules.TERRAIN_PLAIN:
+			_label(world_to_screen(HexRules.hex_to_world(hover_hex.x, hover_hex.y, HEX_SIZE),
+				cell_surface(hover_hex) + 18.0) + Vector2(0, -20),
+				HexRules.terrain_label(map_data, hover_hex.x, hover_hex.y),
+				Color("#ffb0a0") if HexRules.terrain_cost(map_data, hover_hex.x, hover_hex.y) == 0
+				else Color("#d9f0c8"), 12)
 
 
 func _site_short(state: Dictionary) -> String:
@@ -349,7 +403,8 @@ func _site_short(state: Dictionary) -> String:
 	if bool(state.get("contested", false)):
 		return "争夺"
 	if capturer >= 0 and progress > 0:
-		return "%s %d/2" % [HexRules.faction_name(capturer), progress]
+		return "%s %d/%d" % [HexRules.faction_name(capturer), progress,
+			HexRules.capture_checks(map_data)]
 	if owner >= 0:
 		return "%s" % HexRules.faction_name(owner)
 	return "中立"
@@ -362,9 +417,9 @@ func _has_unit_at(cell: Vector2i) -> bool:
 	return false
 
 
-func _screen_radius(center: Vector2, world_radius: float) -> float:
-	var edge := world_to_screen(center + Vector2(world_radius, 0.0))
-	return edge.distance_to(world_to_screen(center))
+func _screen_radius(center: Vector2, world_radius: float, height := 0.0) -> float:
+	var edge := world_to_screen(center + Vector2(world_radius, 0.0), height)
+	return edge.distance_to(world_to_screen(center, height))
 
 
 func _label_bar(center: Vector2, width: float, hp: int, maximum: int, color: Color) -> void:

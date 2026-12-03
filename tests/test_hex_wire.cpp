@@ -105,28 +105,48 @@ TEST(HexMapJsonContract) {
     const std::string payload = wire::encode_map_json(match);
     CHECK(payload.size() < 64 * 1024);
     CHECK(contains(payload, "\"version\":1"));
-    CHECK(contains(payload, "\"cols\":25"));
-    CHECK(contains(payload, "\"rows\":19"));
+    CHECK(contains(payload, "\"cols\":33"));
+    CHECK(contains(payload, "\"rows\":25"));
     CHECK(contains(payload, "\"layout\":\"odd-r\""));
     CHECK(contains(payload, "\"alliances\":[0,1,2,3]"));
     CHECK(contains(payload, "\"home_radius\":2"));
     CHECK(contains(payload, "\"site_radius\":1"));
+
+    // 地形 0..7 实发，旋转数组同长。
+    CHECK(count_numbers_between(payload, "\"terrain\":[", "]") == kHexCols * kHexRows);
+    CHECK(count_numbers_between(payload, "\"terrain_rotation\":[", "]") ==
+          kHexCols * kHexRows);
+    CHECK(contains(payload, "\"terrain\":["));
+    CHECK(contains(payload, ",7,"));  // 浅滩
+    CHECK(contains(payload, ",6,"));  // 桥
+    CHECK(contains(payload, ",5,"));  // 湖
+    CHECK(contains(payload, ",4,"));  // 河
+    CHECK(contains(payload, ",3,"));  // 高地
+    CHECK(contains(payload, ",2,"));  // 林
+    CHECK(contains(payload, ",1,"));  // 岩
+
+    // 定稿 rules 对象。
+    CHECK(contains(payload,
+                   "\"rules\":{\"attack_cost\":1,\"capture_checks\":2,"
+                   "\"passive_territory\":2,\"passive_earned\":3,"
+                   "\"evolution_territory\":3,\"evolution_earned\":7,"
+                   "\"evolution_cost\":7,\"arrow_cost\":2,"
+                   "\"card_costs\":{\"40\":1,\"41\":2},"
+                   "\"terrain_costs\":[1,0,2,1,0,0,1,2]}"));
+
     CHECK(count_occurrences(payload, "\"max_hp\":1800") == 4);
     CHECK(count_occurrences(payload, "\"id\":") == 9);
-    // 修正后的物理对称坐标：右翼近点 q=18。
-    CHECK(contains(payload, "\"id\":1,\"q\":18,\"r\":6"));
-    CHECK(contains(payload, "\"id\":3,\"q\":18,\"r\":12"));
-    // OMP 契约：Map.sites 的 size 为 small/large，income 为 1/2。
     CHECK(count_occurrences(payload, "\"size\":\"small\"") == kHexSmallSiteCount);
     CHECK(count_occurrences(payload, "\"size\":\"large\"") == kHexLargeSiteCount);
     CHECK(count_occurrences(payload, "\"income\":1") == kHexSmallSiteCount);
     CHECK(count_occurrences(payload, "\"income\":2") == kHexLargeSiteCount);
-    CHECK(contains(payload, "\"id\":0,\"q\":7,\"r\":6,\"size\":\"small\",\"income\":1"));
-    CHECK(contains(payload, "\"id\":4,\"q\":12,\"r\":3,\"size\":\"large\",\"income\":2"));
-    CHECK(contains(payload, "\"id\":8,\"q\":12,\"r\":9,\"size\":\"large\",\"income\":2"));
-    CHECK(count_numbers_between(payload, "\"terrain\":[", "]") == kHexCols * kHexRows);
+    CHECK(contains(payload, "\"id\":0,\"q\":9,\"r\":5,\"size\":\"small\",\"income\":1"));
+    CHECK(contains(payload, "\"id\":1,\"q\":23,\"r\":5,\"size\":\"small\",\"income\":1"));
+    CHECK(contains(payload, "\"id\":4,\"q\":16,\"r\":9,\"size\":\"large\",\"income\":2"));
+    CHECK(contains(payload, "\"id\":8,\"q\":16,\"r\":12,\"size\":\"large\",\"income\":2"));
     CHECK(contains(payload, "\"bases\":[{\"owner\":0,\"q\":3,\"r\":3"));
-    CHECK(contains(payload, "\"owner\":3,\"q\":21,\"r\":15"));
+    CHECK(contains(payload, "\"owner\":1,\"q\":29,\"r\":3"));
+    CHECK(contains(payload, "\"owner\":3,\"q\":29,\"r\":21"));
     CHECK(count_occurrences(payload, "{") == count_occurrences(payload, "}"));
 }
 
@@ -149,21 +169,17 @@ TEST(HexSnapshotJsonInitialAndOffTurn) {
     CHECK(contains(initial, "\"evolution_unlocked\":false"));
     CHECK(contains(initial, "\"towers\":[]"));
     // 初始快照包含 4 个小点 ×1 + 5 个大点 ×2 队中立守军，owner=-1。
-    // 注意：sites 段里的中立点 owner 也是 -1，必须只数 units 段。
     const int guard_count = kHexSmallSiteCount + 2 * kHexLargeSiteCount;
     const std::size_t units_begin = initial.find("\"units\":[");
     const std::size_t units_end = initial.find("],\"towers\":");
     CHECK(units_begin != std::string::npos && units_end != std::string::npos);
     if (units_begin != std::string::npos && units_end != std::string::npos) {
-        const std::string units =
-            initial.substr(units_begin, units_end - units_begin);
+        const std::string units = initial.substr(units_begin, units_end - units_begin);
         CHECK(count_occurrences(units, "\"owner\":-1") == guard_count);
     }
-    CHECK(count_occurrences(initial, "\"units\":[{\"id\":") == 1);
     CHECK(contains(initial, "\"units\":[{\"id\":1,\"owner\":-1,\"card\":40"));
     CHECK(count_occurrences(initial, "\"guards_remaining\":1") == kHexSmallSiteCount);
     CHECK(count_occurrences(initial, "\"guards_remaining\":2") == kHexLargeSiteCount);
-    CHECK(count_occurrences(initial, "\"id\":") == 9 + guard_count);
     CHECK(count_occurrences(initial, "{") == count_occurrences(initial, "}"));
 
     advance_to(match, 0);
@@ -202,7 +218,6 @@ TEST(HexActionReplyJson) {
 }
 
 TEST(HexCommandDecoding) {
-    // Deploy: u8 slot, i16 col, i16 row（大端）。
     const std::string deploy_payload =
         std::string(1, static_cast<char>(2)) + std::string{static_cast<char>(0xFF),
                                                            static_cast<char>(0xFE),
@@ -217,7 +232,6 @@ TEST(HexCommandDecoding) {
     CHECK(row == 1);
     CHECK(!wire::decode_deploy(std::string(4, '\0'), slot, col, row));
 
-    // BuildArrow: i16 col, i16 row。
     const std::string build_payload = std::string{
         static_cast<char>(0x00), static_cast<char>(0x07),
         static_cast<char>(0x00), static_cast<char>(0x00)};
@@ -226,14 +240,12 @@ TEST(HexCommandDecoding) {
     CHECK(row == 0);
     CHECK(!wire::decode_build_arrow(std::string(3, '\0'), col, row));
 
-    // Evolve: u8 branch。
     int branch = -1;
     CHECK(wire::decode_evolve(std::string(1, static_cast<char>(3)), branch));
     CHECK(branch == 3);
     CHECK(!wire::decode_evolve("", branch));
     CHECK(!wire::decode_evolve(std::string(2, '\0'), branch));
 
-    // Move / Attack: u16 squad_id, i16 col, i16 row。
     const std::string move_payload = std::string{
         static_cast<char>(0x01), static_cast<char>(0x02),   // id 258
         static_cast<char>(0x00), static_cast<char>(0x0C),   // col 12

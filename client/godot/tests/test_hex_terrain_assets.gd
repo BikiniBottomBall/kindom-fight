@@ -1,5 +1,6 @@
 # 地形 GLB 资产回归：8 类模型都能解析、有真实网格/材质，并满足
 # 尖顶六边形（Godot XZ、半径 1、格心原点、底部贴 y=0）的导入约定。
+# 另外验证战场层每种 GLB 只解析一次、按地形批渲染，rotation 0..5 进入实例变换。
 extends SceneTree
 
 const GLB_DIR := "res://assets/hex_terrain"
@@ -8,6 +9,10 @@ const MIN_HEIGHT := {
 	"plain": 0.02, "forest": 0.55, "highland": 0.30, "rock": 0.45,
 	"river": 0.03, "lake": 0.04, "bridge": 0.20, "ford": 0.02,
 }
+const Battlefield = preload("res://scripts/hex_battlefield.gd")
+const HexWire = preload("res://scripts/hex_wire.gd")
+const HexRules = preload("res://scripts/hex_rules.gd")
+const Fixture = preload("res://tests/hex_fixture.gd")
 
 var _passed := 0
 var _failed := 0
@@ -23,6 +28,54 @@ func _initialize() -> void:
 func _run() -> void:
 	for name in MODELS:
 		_check_model(name)
+	_check_battlefield()
+
+
+func _check_battlefield() -> void:
+	var parsed := HexWire.parse_map(Fixture.map_bytes())
+	_ok(bool(parsed.ok), "战场夹具地图可解析")
+	var battle = Battlefield.new()
+	root.add_child(battle)
+	battle.set_map(parsed)
+	_eq(battle._terrain_cache.size(), 8, "八种地形各解析一次并缓存")
+	var first := {}
+	for kind in range(8):
+		var mesh: ArrayMesh = battle._terrain_mesh(kind)
+		_ok(mesh != null, "地形 %d 合并出网格" % kind)
+		if mesh == null:
+			continue
+		_eq(mesh.get_surface_count(), 1, "地形 %d 合并为单表面批渲染" % kind)
+		_ok(mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX].size() > 60,
+			"地形 %d 顶点来自 GLB" % kind)
+		first[kind] = mesh
+	for kind in range(8):
+		_ok(battle._terrain_mesh(kind) == first[kind], "地形 %d 复用缓存" % kind)
+	var batches := []
+	for child in battle._terrain_root.get_children():
+		if child is MultiMeshInstance3D:
+			batches.append(child)
+	_eq(batches.size(), 8, "每种地形一个 MultiMesh 批次")
+	var total := 0
+	for batch: MultiMeshInstance3D in batches:
+		total += batch.multimesh.instance_count
+	_eq(total, 33 * 25, "825 格全部进入地形批渲染")
+	var bridge_basis := battle.terrain_instance_transform(Vector2i(12, 18)).basis
+	var ford_basis := battle.terrain_instance_transform(Vector2i(13, 18)).basis
+	_ok(bridge_basis.x.x > 0.0,
+		"桥 rotation 0 保持默认朝向（x=%.2f）" % bridge_basis.x.x)
+	_ok(ford_basis.x.x < 0.0,
+		"浅滩 rotation 3 绕 +Y 旋转 180°（x=%.2f）" % ford_basis.x.x)
+	_ok(battle.surface_height_at(9, 18) > battle.surface_height_at(6, 18),
+		"高地可站立面高于平地")
+	_ok(battle.surface_height_at(12, 18) > battle.surface_height_at(6, 18),
+		"桥面高于平地")
+	var fallback: ArrayMesh = battle._fallback_terrain(3)
+	var box: AABB = fallback.get_aabb()
+	_ok(is_equal_approx(box.size.x, sqrt(3.0)) and absf(box.size.x - sqrt(3.0)) < 0.01,
+		"fallback 网格按模型单位半径 1，不再二次缩放（x=%.3f）" % box.size.x)
+	_ok(absf(box.size.y - 0.47) < 0.01,
+		"fallback 高度沿用模型单位（y=%.3f）" % box.size.y)
+	battle.free()
 
 
 func _check_model(name: String) -> void:
@@ -106,3 +159,11 @@ func _ok(condition: bool, what: String) -> void:
 	else:
 		_failed += 1
 		printerr("  [FAIL] ", what)
+
+
+func _eq(actual: Variant, expected: Variant, what: String) -> void:
+	if actual == expected:
+		_passed += 1
+	else:
+		_failed += 1
+		printerr("  [FAIL] %s：实际 %s，期望 %s" % [what, str(actual), str(expected)])

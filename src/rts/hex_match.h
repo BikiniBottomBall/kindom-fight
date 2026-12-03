@@ -1,7 +1,7 @@
 // 六角格回合制对局内核（服务端权威）。
 //
 // 这是 Godot 客户端当前使用的唯一可玩模式：
-//   · 25×19 的 odd-r（odd rows shifted right）尖顶六边形地图；
+//   · 33×25 的 odd-r（odd rows shifted right）尖顶六边形地图；
 //   · 4 个等色席位，掷 2D20 决定整局固定的行动顺序；
 //   · 一个回合 = 每个存活席位按顺序行动一次，行动方显式结束回合；
 //   · 兵团部署 / 移动 / 攻击 / 资源点两回合占领 / 箭塔 / 钱包经济 / 进化；
@@ -22,11 +22,42 @@
 namespace kingdom_fight::rts::hex {
 
 // ---- 地图 -----------------------------------------------------------------
-inline constexpr int kHexCols = 25;
-inline constexpr int kHexRows = 19;
+inline constexpr int kHexCols = 33;
+inline constexpr int kHexRows = 25;
 inline constexpr int kHexPlayers = 4;
 inline constexpr int kHexHomeRadius = 2;  // 含核心格
 inline constexpr int kHexSiteRadius = 1;  // 资源点区域 = 中心 + 6 邻居
+
+// ---- 地形 -----------------------------------------------------------------
+// 协议固定值：0 平地 / 1 岩石 / 2 林地 / 3 高地 / 4 河流 / 5 湖泊 / 6 桥 / 7 浅滩。
+// 1 保持旧地图“不可通过”的语义；cost 0 的其他地形同样不可通过。
+enum HexTerrain : std::uint8_t {
+    kHexTerrainPlain = 0,
+    kHexTerrainRock = 1,
+    kHexTerrainForest = 2,
+    kHexTerrainHighland = 3,
+    kHexTerrainRiver = 4,
+    kHexTerrainLake = 5,
+    kHexTerrainBridge = 6,
+    kHexTerrainFord = 7,
+};
+
+inline constexpr std::array<int, 8> kHexTerrainCosts{1, 0, 2, 1, 0, 0, 1, 2};
+
+[[nodiscard]] constexpr int hex_terrain_cost(std::uint8_t terrain) {
+    return terrain < kHexTerrainCosts.size() ? kHexTerrainCosts[terrain] : 0;
+}
+
+// 高地是唯一抬高远程射界的地形；岩石本身不可站，不参与高度。
+[[nodiscard]] constexpr int hex_terrain_height(std::uint8_t terrain) {
+    return terrain == kHexTerrainHighland ? 1 : 0;
+}
+
+// 箭塔可建地形：平地 / 林地 / 高地；桥、浅滩与不可走格不行。
+[[nodiscard]] constexpr bool hex_buildable_terrain(std::uint8_t terrain) {
+    return terrain == kHexTerrainPlain || terrain == kHexTerrainForest ||
+           terrain == kHexTerrainHighland;
+}
 
 // ---- 资源点规模 ------------------------------------------------------------
 // 四个靠近基地的角位据点是“小点”（+1 资源/回合），其余五个是“大点”（+2）。
@@ -84,9 +115,12 @@ inline constexpr int kHexTowerSiteHpPercent = 30;  // 工地按 30% 血出现，
 // ---- 经济 / 门槛 -----------------------------------------------------------
 inline constexpr int kHexPassiveTerritory = 2;
 inline constexpr int kHexPassiveEarned = 3;
-inline constexpr int kHexEvolutionTerritory = 2;
+inline constexpr int kHexEvolutionTerritory = 3;
 inline constexpr int kHexEvolutionEarned = 7;
 inline constexpr int kHexEvolutionCost = 7;
+
+// ---- 行动点 ----------------------------------------------------------------
+inline constexpr int kHexAttackCost = 1;  // 手动攻击（速射两发也只算一次）
 
 // ---- 伤害倍率（千分比） ----------------------------------------------------
 inline constexpr int kHexStructureDamagePermille = 750;        // 75%
@@ -120,15 +154,21 @@ inline constexpr std::array<Axial, 6> kHexDirections{{
 struct HexMap {
     int cols = kHexCols;
     int rows = kHexRows;
-    std::vector<std::uint8_t> terrain;  // 0 = 可走，1 = 不可走；row-major (col + row * cols)
+    // 逐格地形 id（见 HexTerrain），row-major (col + row * cols)。
+    std::vector<std::uint8_t> terrain;
+    // 可选并行数组：每格相对资产默认朝向的 60° 旋转步数（0..5）。
+    std::vector<std::uint8_t> terrain_rotation;
 
     [[nodiscard]] bool in_bounds(Axial cell) const;
     [[nodiscard]] bool passable(Axial cell) const;
     [[nodiscard]] std::uint8_t at(Axial cell) const;
+    [[nodiscard]] std::uint8_t rotation_at(Axial cell) const;
     void set(Axial cell, std::uint8_t value);
+    void set_rotation(Axial cell, std::uint8_t value);
 };
 
-// 有界 BFS：返回起点 + 所有 cost <= max_cost 的六角格及步数。
+// 有界加权最短路：返回起点 + 所有最短代价 <= max_cost 的六角格及代价。
+// 每步进入目标格的代价由 kHexTerrainCosts 决定（森林/浅滩 2，其余可通行 1）。
 // blocked 与 map.terrain 同尺寸（row-major），非 0 表示单位/建筑占位。
 struct HexReach {
     Axial cell{};
@@ -138,7 +178,17 @@ struct HexReach {
 [[nodiscard]] std::vector<HexReach> hex_bfs(const HexMap& map, Axial start, int max_cost,
                                            const std::vector<std::uint8_t>& blocked);
 
-// 默认地图：25×19，全开放对称地面（pilot 优先可读性，不做随机地形）。
+// 远程射线：从 from 到 to 的直线（不含两端）若穿过岩石格，则被阻断。
+// 端点先规范化，因此单/双方向结果一致；cube 取整固定 tie-break 处理夹边。
+[[nodiscard]] std::vector<Axial> hex_line_between(Axial from, Axial to);
+[[nodiscard]] bool hex_has_clear_shot(const HexMap& map, Axial from, Axial to);
+[[nodiscard]] int hex_terrain_height_at(const HexMap& map, Axial cell);
+// 远程兵团的有效射程：高打低 +1、低打高 -1，最低 1；同高返回 base_range。
+[[nodiscard]] int hex_effective_range(const HexMap& map, Axial from, Axial to,
+                                      int base_range);
+
+// 默认地图：33×25，四角基地 + 4 小点 + 5 大点、两行河流与桥/浅滩，
+// 实铺河/湖/林/岩/高地（布局逐格固定，便于复现与线协议断言）。
 [[nodiscard]] HexMap make_default_map();
 
 // ---- 开局掷骰 --------------------------------------------------------------
@@ -166,6 +216,11 @@ struct HexConfig {
     int overtime_rounds = kHexOvertimeRounds;
     // 仅测试 / 快速模式会覆盖核心血量；正常服务端用 1800。
     std::array<int, kHexPlayers> core_hp{kHexCoreHp, kHexCoreHp, kHexCoreHp, kHexCoreHp};
+    // 仅单测使用：长度等于地图格数时替换默认地形（地形 0..7），不进入协议。
+    std::vector<std::uint8_t> terrain_override;
+    // 仅单测使用：开局即带某个进化形态，便于覆盖速射 / 射程规则。
+    std::array<int, kHexPlayers> spear_form_override{0, 0, 0, 0};
+    std::array<int, kHexPlayers> archer_form_override{0, 0, 0, 0};
 };
 
 struct HexSquad {
@@ -182,7 +237,7 @@ struct HexSquad {
     int ap = 0;
     int max_ap = 0;
     bool ready = false;
-    bool can_attack = false;
+    bool can_attack = false;  // 本回合手动攻击是否还没用过
     // >= 0 表示这是该资源点的中立守军（固定站位、不占玩家席位）；
     // -1 表示普通玩家兵团。AI / 伤害 / 删除路径都必须先处理 -1。
     int guard_site = -1;
@@ -217,7 +272,9 @@ struct HexPlayer {
     int wallet = 0;
     int earned = 0;
     int territory = kHexHomeTerritory;
-    bool passive_unlocked = false;
+    bool passive_unlocked = false;  // 粘性：达成后永久保留
+    // 当前领地/累计资格（territory >= 3 且 earned >= 7）；丢点会回退，
+    // 不包含钱包余额，也不包含“该分支是否已选”。
     bool evolution_unlocked = false;
     int spear_form = 0;
     int archer_form = 0;
@@ -345,6 +402,8 @@ private:
     [[nodiscard]] bool occupied_except(Axial cell, std::uint16_t ignore_squad) const;
     [[nodiscard]] std::vector<MoveOption> compute_moves(const HexSquad& squad) const;
     [[nodiscard]] std::vector<Axial> compute_targets(const HexSquad& squad) const;
+    [[nodiscard]] bool squad_in_attack_range(const HexSquad& squad, Axial cell) const;
+    [[nodiscard]] bool can_build_on(std::uint8_t terrain) const;
 
     HexConfig config_{};
     HexMap map_{};

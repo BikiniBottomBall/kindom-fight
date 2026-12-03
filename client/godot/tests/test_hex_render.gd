@@ -129,6 +129,67 @@ func _run() -> void:
 		_ok(zoom_color.r8 > 180 and zoom_color.g8 > 170 and zoom_color.b8 > 150
 			and zoom_color.r8 >= zoom_color.b8,
 			"特写下守军血条仍可见：%s" % str(zoom_color))
+	# 八地形展示带：4×2 的 0..7 地形全部在同一画面里，放大后抓第二张证据。
+	main.board.hover_hex = Vector2i(-1, -1)
+	main.board.focus_cell(9, 18)
+	for i in 8:
+		await process_frame
+	await RenderingServer.frame_post_draw
+	var terrain_image: Image = root.get_texture().get_image()
+	var terrain_shot := out_dir.path_join("hex-terrain-eight-evidence.png")
+	var terrain_error := terrain_image.save_png(terrain_shot)
+	print("[render] 八地形证据截图 %s (err=%d)" % [terrain_shot, terrain_error])
+	_ok(terrain_error == OK, "八地形证据截图写入成功")
+	var showcase := [Vector2i(6, 18), Vector2i(7, 18), Vector2i(8, 18),
+		Vector2i(9, 18), Vector2i(10, 18), Vector2i(11, 18),
+		Vector2i(12, 18), Vector2i(13, 18)]
+	var averages := []
+	var pixel_stats := []
+	for kind in showcase.size():
+		var cell: Vector2i = showcase[kind]
+		var surface: float = main.board.cell_surface(cell)
+		var center: Vector2 = main.board.world_to_screen(
+			main.board.hex_center(cell), surface)
+		_ok(main.board.VIEW_RECT.has_point(center), "展示带地形 %d 在视口内" % kind)
+		var total := Color(0, 0, 0, 0)
+		var samples := 0
+		var non_background := 0
+		var blue_px := 0
+		var green_px := 0
+		var warm_px := 0
+		for dy in range(-16, 17, 4):
+			for dx in range(-16, 17, 4):
+				var point := center + Vector2(dx, dy)
+				if not main.board.VIEW_RECT.has_point(point):
+					continue
+				var color := terrain_image.get_pixel(int(point.x), int(point.y))
+				total += color
+				samples += 1
+				if color.r8 > 24 or color.g8 > 24 or color.b8 > 24:
+					non_background += 1
+				if color.b8 > color.r8 + 12 and color.b8 > color.g8 + 4:
+					blue_px += 1
+				if color.g8 > color.r8 + 10 and color.g8 > color.b8 + 4:
+					green_px += 1
+				if color.r8 > color.b8 + 12 and color.r8 > 70:
+					warm_px += 1
+		_ok(samples > 20 and non_background > 20,
+			"地形 %d 在画面中有实体像素" % kind)
+		averages.append(total / float(maxi(1, samples)))
+		pixel_stats.append({"blue": blue_px, "green": green_px, "warm": warm_px})
+	_ok((pixel_stats[4] as Dictionary).blue > 4, "河流可见水色像素")
+	_ok((pixel_stats[5] as Dictionary).blue > 4, "湖泊可见水色像素")
+	_ok((pixel_stats[6] as Dictionary).warm > 4, "桥可见木色像素")
+	_ok((pixel_stats[0] as Dictionary).green > 8, "平地呈陆地绿")
+	_ok((pixel_stats[2] as Dictionary).green > 8, "林地呈陆地绿")
+	var bridge_avg: Color = averages[6]
+	var ford_avg: Color = averages[7]
+	var color_delta := absf(bridge_avg.r - ford_avg.r) + absf(bridge_avg.g - ford_avg.g) \
+		+ absf(bridge_avg.b - ford_avg.b)
+	_ok(color_delta > 0.04,
+		"桥与浅滩平均色可区分：%s vs %s (delta=%.3f)" % [
+			str(bridge_avg), str(ford_avg), color_delta])
+
 	print("\n%d 通过 / %d 失败" % [_passed, _failed])
 	main.free()
 	quit(1 if _failed > 0 else 0)

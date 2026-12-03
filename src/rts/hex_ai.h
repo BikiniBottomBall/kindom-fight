@@ -27,6 +27,7 @@ private:
     void begin_turn_if_needed(const HexMatch& match);
     [[nodiscard]] bool try_evolve(HexMatch& match);
     [[nodiscard]] bool try_attack(HexMatch& match);
+    [[nodiscard]] bool finish_post_attack_move(HexMatch& match);
     [[nodiscard]] bool try_deploy(HexMatch& match);
     [[nodiscard]] bool try_build(HexMatch& match);
     [[nodiscard]] bool try_move(HexMatch& match);
@@ -38,14 +39,21 @@ private:
     [[nodiscard]] bool attempted(std::uint16_t id) const;
     void mark_attempted(std::uint16_t id);
     [[nodiscard]] int deploy_limit() const;
+    [[nodiscard]] int attack_priority(const HexMatch& match, const HexSquad& squad,
+                                      Axial target) const;
+    [[nodiscard]] bool move_toward_objective(HexMatch& match, const HexSquad& squad,
+                                             Axial objective, bool reserve_for_attack);
+    [[nodiscard]] bool hostile_near(const HexMatch& match, Axial cell, int radius) const;
 
     int seat_ = 1;
     AiLevel level_ = AiLevel::Normal;
     int last_round_ = -1;
     int last_seat_ = -1;
     int deployed_ = 0;
+    int steps_this_turn_ = 0;
     bool built_ = false;
     bool evolved_ = false;
+    std::uint16_t pending_move_squad_ = 0;
     std::vector<std::uint16_t> attempted_;
 };
 

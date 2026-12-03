@@ -16,11 +16,44 @@ const HAND_SIZE := 3
 const CARD_COUNT := 2
 const DECK := [CARD_SPEAR, CARD_ARCHER, CARD_SPEAR, CARD_ARCHER,
 	CARD_SPEAR, CARD_ARCHER]
-const EVOLUTION_COST := 7
-const PASSIVE_TERRITORY := 2
-const PASSIVE_EARNED := 3
-const EVOLUTION_TERRITORY := 2
-const EVOLUTION_EARNED := 7
+
+# 新地图 Map.rules 缺失时的保守默认值；旧服务器没有 rules 时另用 LEGACY_RULES。
+const DEFAULT_RULES := {
+	"attack_cost": 1,
+	"capture_checks": 2,
+	"passive_territory": 2,
+	"passive_earned": 3,
+	"evolution_territory": 3,
+	"evolution_earned": 7,
+	"evolution_cost": 7,
+	"arrow_cost": 2,
+	"card_costs": {"40": 1, "41": 2},
+	"terrain_costs": [1, 0, 2, 1, 0, 0, 1, 2],
+}
+
+# 旧 25×19 / 0-1 地形服务器的回退口径：进化门槛仍是领地 2。
+const LEGACY_RULES := {
+	"attack_cost": 1,
+	"capture_checks": 2,
+	"passive_territory": 2,
+	"passive_earned": 3,
+	"evolution_territory": 2,
+	"evolution_earned": 7,
+	"evolution_cost": 7,
+	"arrow_cost": 2,
+	"card_costs": {"40": 1, "41": 2},
+	"terrain_costs": [1, 0, 2, 1, 0, 0, 1, 2],
+}
+
+const TERRAIN_PLAIN := 0
+const TERRAIN_ROCK := 1
+const TERRAIN_FOREST := 2
+const TERRAIN_HIGHLAND := 3
+const TERRAIN_RIVER := 4
+const TERRAIN_LAKE := 5
+const TERRAIN_BRIDGE := 6
+const TERRAIN_FORD := 7
+const TERRAIN_NAMES := ["平地", "岩石", "林地", "高地", "河流", "湖泊", "桥", "浅滩"]
 
 const FORM_BASIC := 0
 const FORM_FIRST := 1
@@ -144,12 +177,38 @@ static func species_for_card(card_id: int) -> String:
 	return ""
 
 
-static func card_cost(card_id: int) -> int:
-	if card_id == CARD_ARCHER:
-		return 2
-	if card_id == CARD_SPEAR:
-		return 1
+## 服务端 Map.rules 为准；旧地图没有 rules 时用旧 0/1 口径。
+## 这里不复制字典：wire 已归一，渲染循环每格查询也只读。
+static func map_rules(map_data: Dictionary) -> Dictionary:
+	var rules = map_data.get("rules", null)
+	if rules is Dictionary:
+		return rules
+	return LEGACY_RULES
+
+
+static func rule_int(map_data: Dictionary, key: String, fallback: int) -> int:
+	var rules := map_rules(map_data)
+	return int(rules.get(key, fallback))
+
+
+static func card_cost(map_data: Dictionary, card_id: int) -> int:
+	var costs = map_rules(map_data).get("card_costs", {})
+	var key := str(card_id)
+	if costs is Dictionary and costs.has(key):
+		return maxi(0, int(costs[key]))
 	return 0
+
+
+static func arrow_cost(map_data: Dictionary) -> int:
+	return rule_int(map_data, "arrow_cost", 2)
+
+
+static func attack_cost(map_data: Dictionary) -> int:
+	return rule_int(map_data, "attack_cost", 1)
+
+
+static func capture_checks(map_data: Dictionary) -> int:
+	return maxi(1, rule_int(map_data, "capture_checks", 2))
 
 
 static func basic_name(card_id: int) -> String:
@@ -199,7 +258,8 @@ static func form_name_for(player: Dictionary, species: String) -> String:
 	return "基础"
 
 
-static func card_info(card_id: int, snap: Dictionary, owner: int) -> Dictionary:
+static func card_info(card_id: int, snap: Dictionary, owner: int,
+		map_data: Dictionary = {}) -> Dictionary:
 	var player := player_of(snap, owner)
 	var species := species_for_card(card_id)
 	var form := form_for(player, species)
@@ -213,7 +273,7 @@ static func card_info(card_id: int, snap: Dictionary, owner: int) -> Dictionary:
 		"kind": 0,
 		"costs": [],
 		"ap": 0,
-		"resource_cost": card_cost(card_id),
+		"resource_cost": card_cost(map_data, card_id),
 		"species": species,
 		"form": form,
 		"slot_bound": true,
@@ -234,17 +294,20 @@ static func card_info(card_id: int, snap: Dictionary, owner: int) -> Dictionary:
 	return info
 
 
-## 被动：领地 >=2 且累计获得 >=3，永久生效（快照字段为准）。
-static func passive_state(snap: Dictionary, owner: int) -> Dictionary:
+## 被动：领地/累计获得阈值来自服务端 rules；passive_unlocked 是粘性快照字段。
+static func passive_state(snap: Dictionary, owner: int,
+		map_data: Dictionary = {}) -> Dictionary:
 	var player := player_of(snap, owner)
 	var territory := int(player.get("territory", 0))
 	var earned := int(player.get("earned", 0))
 	var unlocked := bool(player.get("passive_unlocked", false))
+	var need_territory := rule_int(map_data, "passive_territory", 2)
+	var need_earned := rule_int(map_data, "passive_earned", 3)
 	var reason := ""
 	if not unlocked:
-		if territory < PASSIVE_TERRITORY or earned < PASSIVE_EARNED:
+		if territory < need_territory or earned < need_earned:
 			reason = "领地 %d/%d · 累计获得 %d/%d" % [
-				territory, PASSIVE_TERRITORY, earned, PASSIVE_EARNED]
+				territory, need_territory, earned, need_earned]
 		else:
 			reason = "服务端尚未同步部署加成"
 	return {
@@ -254,27 +317,37 @@ static func passive_state(snap: Dictionary, owner: int) -> Dictionary:
 	}
 
 
-static func evolution_state(snap: Dictionary, owner: int) -> Dictionary:
+## evolution_unlocked 是服务端当前资格（只按领地/累计获得，不看资源与已选分支）。
+## 领地降回阈值以下时它会变 false，客户端必须据此禁止尚未发生的进化。
+static func evolution_state(snap: Dictionary, owner: int,
+		map_data: Dictionary = {}) -> Dictionary:
 	var player := player_of(snap, owner)
 	var territory := int(player.get("territory", 0))
 	var earned := int(player.get("earned", 0))
 	var unlocked := bool(player.get("evolution_unlocked", false))
+	var need_territory := rule_int(map_data, "evolution_territory", 3)
+	var need_earned := rule_int(map_data, "evolution_earned", 7)
+	var cost := rule_int(map_data, "evolution_cost", 7)
 	var reason := ""
 	if not unlocked:
-		if territory < EVOLUTION_TERRITORY or earned < EVOLUTION_EARNED:
+		if territory < need_territory or earned < need_earned:
 			reason = "领地 %d/%d · 累计获得 %d/%d" % [
-				territory, EVOLUTION_TERRITORY, earned, EVOLUTION_EARNED]
+				territory, need_territory, earned, need_earned]
 		else:
 			reason = "服务端尚未同步进化资格"
 	return {
 		"unlocked": unlocked,
 		"reason": reason,
-		"label": "分支进化已解锁 · 每物种 7 资源" if unlocked else "分支进化未解锁",
+		"need_territory": need_territory,
+		"need_earned": need_earned,
+		"cost": cost,
+		"label": "分支进化已解锁 · 每物种 %d 资源" % cost if unlocked else "分支进化未解锁",
 	}
 
 
 ## 单个分支按钮状态。enabled 只看经济/资格；AI/inactive 由 HUD 另外禁用。
-static func branch_state(snap: Dictionary, owner: int, branch_id: int) -> Dictionary:
+static func branch_state(snap: Dictionary, owner: int, branch_id: int,
+		map_data: Dictionary = {}) -> Dictionary:
 	var branch := branch_by_id(branch_id)
 	if branch.is_empty():
 		return {"visible": false, "enabled": false, "selected": false,
@@ -288,6 +361,9 @@ static func branch_state(snap: Dictionary, owner: int, branch_id: int) -> Dictio
 	var resources := int(player.get("resources", 0))
 	var territory := int(player.get("territory", 0))
 	var earned := int(player.get("earned", 0))
+	var need_territory := rule_int(map_data, "evolution_territory", 3)
+	var need_earned := rule_int(map_data, "evolution_earned", 7)
+	var cost := rule_int(map_data, "evolution_cost", 7)
 	var enabled := false
 	var reason := ""
 	if selected:
@@ -300,13 +376,13 @@ static func branch_state(snap: Dictionary, owner: int, branch_id: int) -> Dictio
 				break
 		reason = "已选 %s，每个物种只能选一个分支" % other
 	elif not unlocked:
-		reason = "需领地 %d/%d · 累计获得 %d/%d" % [
-			territory, EVOLUTION_TERRITORY, earned, EVOLUTION_EARNED]
-	elif resources < EVOLUTION_COST:
-		reason = "需 %d 资源（当前 %d）" % [EVOLUTION_COST, resources]
+		reason = "领地%d/%d · 累计%d/%d" % [
+			territory, need_territory, earned, need_earned]
+	elif resources < cost:
+		reason = "需 %d 资源（当前 %d）" % [cost, resources]
 	else:
 		enabled = true
-		reason = "花费 %d 资源" % EVOLUTION_COST
+		reason = "花费 %d 资源" % cost
 	return {"visible": true, "enabled": enabled, "selected": selected,
 		"reason": reason, "branch": branch}
 
@@ -337,6 +413,42 @@ static func terrain_at(map_data: Dictionary, q: int, r: int) -> int:
 	var terrain: Array = map_data.get("terrain", [])
 	var index := r * int(map_data.get("cols", 0)) + q
 	return int(terrain[index]) if index >= 0 and index < terrain.size() else 1
+
+
+## 服务端 rules.terrain_costs 为准，0 表示不可通过。
+static func terrain_cost(map_data: Dictionary, q: int, r: int) -> int:
+	var terrain := terrain_at(map_data, q, r)
+	var costs: Array = map_rules(map_data).get("terrain_costs",
+		DEFAULT_RULES.terrain_costs)
+	return int(costs[terrain]) if terrain >= 0 and terrain < costs.size() else 0
+
+
+static func terrain_passable(map_data: Dictionary, q: int, r: int) -> bool:
+	return terrain_cost(map_data, q, r) > 0
+
+
+static func terrain_name(terrain: int) -> String:
+	return TERRAIN_NAMES[terrain] if terrain >= 0 and terrain < TERRAIN_NAMES.size() else "未知"
+
+
+## 地形旋转：每步 60°，绕 Godot +Y；数组与 terrain 同行优先，缺省 0。
+static func terrain_rotation(map_data: Dictionary, q: int, r: int) -> int:
+	var rotations: Array = map_data.get("terrain_rotation", [])
+	if rotations.is_empty():
+		return 0
+	var index := r * int(map_data.get("cols", 0)) + q
+	if index < 0 or index >= rotations.size():
+		return 0
+	return int(rotations[index]) % 6
+
+
+## hover/格标统一文案：名字 + 权威移动成本，绝不把非 0 地形一律说成不可通行。
+## 旋转只影响渲染朝向，不进入用户文案。
+static func terrain_label(map_data: Dictionary, q: int, r: int) -> String:
+	var terrain := terrain_at(map_data, q, r)
+	var cost := terrain_cost(map_data, q, r)
+	var suffix := ("移动成本 %d" % cost) if cost > 0 else "不可通行"
+	return "%s · %s" % [terrain_name(terrain), suffix]
 
 
 static func hex_distance(a: Vector2i, b: Vector2i) -> int:

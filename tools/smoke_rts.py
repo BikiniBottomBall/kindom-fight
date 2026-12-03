@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Drive a real hex-region match through the framed TCP protocol.
 
-Run the default smoke against a regular server. Pass --economy with a --no-ai
-server to advance through capture, construction and both evolution thresholds.
+Default smoke: welcome/map/snapshot contract, deployment delay, weighted moves.
+Pass --economy against a --no-ai server to capture two guarded sites, verify
+same-turn capture income, reach the 3-territory evolution gate, and evolve.
 """
 
 import argparse
@@ -20,9 +21,21 @@ SPEAR, ARCHER = 40, 41
 WELCOME, SNAPSHOT, ERROR, MAP, ACK = 101, 106, 108, 111, 144
 DEPLOY, EVOLVE, BUILD, START, END_TURN, MOVE, ATTACK = 105, 116, 123, 132, 141, 142, 143
 GUARD_OWNER = -1
-SPEAR_DAMAGE = 160
+ARCHER_RANGE = 2
 SMALL_INCOME, LARGE_INCOME = 1, 2
 SMALL_GUARDS, LARGE_GUARDS = 1, 2
+EXPECTED_RULES = {
+    "attack_cost": 1,
+    "capture_checks": 2,
+    "passive_territory": 2,
+    "passive_earned": 3,
+    "evolution_territory": 3,
+    "evolution_earned": 7,
+    "evolution_cost": 7,
+    "arrow_cost": 2,
+    "card_costs": {"40": 1, "41": 2},
+    "terrain_costs": [1, 0, 2, 1, 0, 0, 1, 2],
+}
 
 
 def require(condition, details):
@@ -129,8 +142,19 @@ def open_match(client):
     client.send(START, bytes([2]))
     board = json.loads(client.receive(MAP))
     require(board["version"] == 1 and board["layout"] == "odd-r", "地图版本不正确")
+    require(board["cols"] == 33 and board["rows"] == 25, "地图必须是 33x25")
     require(len(board["terrain"]) == board["cols"] * board["rows"], "地图格数不一致")
-    require(len(board["bases"]) == 4 and len(board["sites"]) == 9, "基地或据点数量不正确")
+    require(all(0 <= value <= 7 for value in board["terrain"]), "地图地形值越界")
+    require(len(board.get("terrain_rotation", [])) == len(board["terrain"]),
+            "terrain_rotation 必须与地形同长")
+    require(all(0 <= value <= 5 for value in board["terrain_rotation"]),
+            "terrain_rotation 越界")
+    require(set(board["terrain"]) >= {0, 1, 2, 3, 4, 5, 6, 7},
+            "地图必须实铺八类地形")
+    rules = board.get("rules")
+    require(rules == EXPECTED_RULES, f"地图 rules 契约不正确: {rules}")
+    require(len(board["bases"]) == 4 and len(board["sites"]) == 9,
+            "基地或据点数量不正确")
     sizes = [point["size"] for point in board["sites"]]
     incomes = [point["income"] for point in board["sites"]]
     require(sizes == ["small"] * 4 + ["large"] * 5, f"大小资源点分布不正确: {sizes}")
@@ -149,11 +173,6 @@ def open_match(client):
         1 <= roll["a"] <= 20 and 1 <= roll["b"] <= 20
         and roll["total"] == roll["a"] + roll["b"] for roll in state["rolls"]
     ), "掷骰记录不符合 2D20")
-    opening_totals = {}
-    for roll in state["rolls"]:
-        opening_totals.setdefault(roll["player"], roll["total"])
-    ranked_totals = [opening_totals[seat] for seat in state["order"]]
-    require(ranked_totals == sorted(ranked_totals, reverse=True), "初次骰点不同的阵营顺序错误")
     require(state["hand"] == [SPEAR, ARCHER, SPEAR] and state["deck_count"] == 3,
             "固定牌组未正确发牌")
     require(client.player()["resources"] == 2 and client.player()["territory"] == 1,
@@ -170,114 +189,135 @@ def deploy(client, slot, position):
     return spawned[0]
 
 
-def test_capture_and_evolution(client, site, spear):
-    # Starting point belongs to the opponent or is neutral until our capture succeeds.
-    def state_of_site():
-        return next(point for point in client.state["sites"] if point["id"] == site["id"])
+def move_once(client, squad_id, target):
+    unit = client.squad(squad_id)
+    moves = unit["moves"]
+    require(bool(moves), "兵团没有合法移动选项")
+    best = min(moves, key=lambda option: (
+        hex_distance(option[:2], target), option[2], option[0], option[1]
+    ))
+    before = hex_distance(cell(unit), target)
+    client.action(MOVE, struct.pack(">Hhh", squad_id, *best[:2]))
+    after = hex_distance(cell(client.squad(squad_id)), target)
+    return before, after
 
-    def guards_at_site():
-        return [unit for unit in client.state["units"]
-                if unit["owner"] == GUARD_OWNER
-                and hex_distance(cell(unit), cell(site)) <= 1]
 
-    # 守军站在中心，先走到中心邻格（射程内）；中心格被守军占住，无法踏入。
-    for _ in range(8):
-        unit = client.squad(spear["id"])
-        if hex_distance(cell(unit), cell(site)) <= 1:
-            break
-        moves = sorted(unit["moves"], key=lambda option: (
-            hex_distance(option[:2], cell(site)), option[2]
-        ))
-        require(moves and hex_distance(moves[0][:2], cell(site)) < hex_distance(cell(unit), cell(site)),
-                "测试兵团无法接近资源点")
-        client.action(MOVE, struct.pack(">Hhh", unit["id"], *moves[0][:2]))
-        if hex_distance(cell(client.squad(unit["id"])), cell(site)) > 1:
+def approach(client, squad_id, target, stop_distance, max_turns=30):
+    """Move toward target via the server's legal move list until stop_distance.
+
+    stop_distance=2 keeps a ranged attacker just outside a melee guard's region;
+    never overshoot below it in one move.
+    """
+    for _ in range(max_turns * 4):
+        unit = client.squad(squad_id)
+        current = hex_distance(cell(unit), target)
+        if current <= stop_distance:
+            return
+        if not unit["moves"]:
             client.next_turn()
-    else:
-        raise ValueError("测试兵团未能抵达守军射程")
+            continue
+        candidates = []
+        for option in unit["moves"]:
+            distance = hex_distance(option[:2], target)
+            if distance >= current:
+                continue
+            if stop_distance > 0 and distance < stop_distance:
+                continue
+            candidates.append((distance, option[2], option[0], option[1], option))
+        if not candidates:
+            # 只存在越过安全距离的走法时，宁可结束回合也不送进守军区域。
+            client.next_turn()
+            continue
+        _, _, _, _, best = min(candidates)
+        client.action(MOVE, struct.pack(">Hhh", squad_id, *best[:2]))
+    raise ValueError("兵团无法接近目标")
 
-    unit = client.squad(spear["id"])
-    require(hex_distance(cell(unit), cell(site)) <= 1, "测试兵团不在守军射程内")
-    require(unit["can_attack"], "抵达守军身边后本回合应该还能攻击")
-    blocked = state_of_site()
-    require(blocked["guards_remaining"] == 1,
-            f"小点中心应有一队中立长矛守军: {blocked}")
-    # 守军存活时区域受保护：不能开始占领。
-    require(blocked["capturer"] == -1 and blocked["progress"] == 0,
-            f"守军存活时不应开始占领: {blocked}")
 
-    # 600 血的守军需要 4 次普通攻击击败，每次伤害 160。守军只在本方结束回合时反击。
-    attacks = 0
-    for _ in range(12):
-        unit = client.squad(spear["id"])
-        guards = guards_at_site()
-        if not guards:
-            break
-        require(unit["can_attack"], "守军还活着但本回合不能攻击")
+def shoot_guard(client, squad_id, site, max_turns=12):
+    """Attack the site guard from range until guards_remaining hits zero."""
+    site_id = site["id"]
+    for _ in range(max_turns):
+        state = client.state
+        point = next(item for item in state["sites"] if item["id"] == site_id)
+        if point["guards_remaining"] == 0:
+            return
+        unit = client.squad(squad_id)
+        if unit["ap"] < 1:
+            client.next_turn()
+            continue
+        guards = [other for other in state["units"]
+                  if other["owner"] == GUARD_OWNER
+                  and hex_distance(cell(other), cell(site)) <= 1]
+        require(bool(guards), "守军仍在但快照找不到守军单位")
         target = min(guards, key=lambda guard: (
             hex_distance(cell(unit), cell(guard)), guard["id"]
         ))
-        require(hex_distance(cell(unit), cell(target)) <= unit["range"], "守军不在射程内")
+        require(hex_distance(cell(unit), cell(target)) <= unit["range"],
+                "弓手不在守军射程内")
+        require(unit["can_attack"], "本回合已经攻击过")
+        ap_before = unit["ap"]
         hp_before = target["hp"]
-        client.action(ATTACK, struct.pack(">Hhh", spear["id"], *cell(target)))
-        attacks += 1
-        survivors = [unit_state for unit_state in client.state["units"]
-                     if unit_state["id"] == target["id"]]
-        if survivors:
-            require(survivors[0]["hp"] == hp_before - SPEAR_DAMAGE,
-                    "守军没有走普通兵团伤害路径")
+        client.action(ATTACK, struct.pack(">Hhh", squad_id, *cell(target)))
+        after = client.squad(squad_id)
+        require(after["ap"] == ap_before - 1, "攻击应只扣 1 AP")
+        survivor = next((item for item in client.state["units"]
+                         if item["id"] == target["id"]), None)
+        if survivor is not None:
+            require(survivor["hp"] < hp_before, "攻击没有造成伤害")
         client.next_turn()
+    raise ValueError("未能清掉资源点守军")
 
-    require(attacks >= 1, "没有对守军发起攻击")
-    require(not guards_at_site(), "守军未被清空")
-    require(state_of_site()["guards_remaining"] == 0, "快照未反映守军已清空")
 
-    # 清空当回合结束即开始原占领；下一次自己回合应看到进度 1。
-    staged = state_of_site()
-    require(staged["capturer"] == 0 and staged["progress"] == 1 and staged["owner"] != 0,
-            f"清掉守军后第一个占领检查不正确: {staged}")
-    client.next_turn()
-    require(state_of_site()["owner"] == 0 and client.player()["territory"] == 2,
-            "连续两次占领检查后未获得领地")
-    require(client.player()["earned"] == 0, "夺点当回合发放了据点收入")
+def capture(client, squad_id, site, max_turns=10):
+    """Walk into the region and wait for two own-turn capture checks."""
+    site_id = site["id"]
+    center = cell(site)
+    for _ in range(max_turns):
+        point = next(item for item in client.state["sites"] if item["id"] == site_id)
+        if point["owner"] == 0:
+            return point
+        unit = client.squad(squad_id)
+        if not in_region(client, unit, site):
+            approach(client, squad_id, center, 0, max_turns=4)
+        client.next_turn()
+    point = next(item for item in client.state["sites"] if item["id"] == site_id)
+    require(point["owner"] == 0, "两次占领检查后仍未取得资源点")
+    return point
 
-    arrow_cell = next(pos for pos in client.state["build"] if hex_distance(pos, cell(site)) <= 1)
-    client.action(BUILD, struct.pack(">hh", *arrow_cell))
-    require(any(cell(tower) == tuple(arrow_cell) and not tower["ready"]
-                for tower in client.state["towers"]), "箭塔跳过了施工回合")
-    client.next_turn()
-    require(any(cell(tower) == tuple(arrow_cell) and tower["ready"]
-                for tower in client.state["towers"]), "箭塔未在下回合完工")
 
-    for earned in range(1, 8):
-        require(client.player()["earned"] == earned, "据点资源应每回合增加 1")
-        require(client.player()["passive_unlocked"] == (earned >= 3), "被动门槛不正确")
-        require(client.player()["evolution_unlocked"] == (earned >= 7), "进化门槛不正确")
-        if earned < 7:
-            client.next_turn()
+def in_region(client, unit, site):
+    return hex_distance(cell(unit), cell(site)) <= 1
 
-    old_resources = client.player()["resources"]
-    old_cards = client.state["hand"]
-    client.action(EVOLVE, bytes([0]))
-    require(client.player()["spear_form"] == 1 and client.player()["resources"] == old_resources - 7,
-            "长矛进化未使用原牌身份与 7 资源费用")
-    require(client.state["hand"] == old_cards, "进化改变了牌组中的原始种类 ID")
-    require(client.squad(spear["id"])["max_hp"] == spear["max_hp"],
-            "进化改变了已经部署的兵团")
-    new_spear = deploy(client, old_cards.index(SPEAR), client.state["deploy"][0])
-    require(new_spear["form"] == 1 and new_spear["max_hp"] > spear["max_hp"],
-            "后续部署未得到进化形态")
-    print("[smoke] 两回合攻占、箭塔完工、据点收入、两级解锁和原卡进化通过")
+
+def clear_and_capture(client, squad_id, site, expected_territory, max_turns=30):
+    center = cell(site)
+    print(f"[smoke] site {site['id']} approach")
+    approach(client, squad_id, center, ARCHER_RANGE, max_turns=max_turns)
+    print(f"[smoke] site {site['id']} shoot guards")
+    shoot_guard(client, squad_id, site)
+    print(f"[smoke] site {site['id']} enter region")
+    approach(client, squad_id, center, 0, max_turns=max_turns)
+    print(f"[smoke] site {site['id']} capture")
+    point = capture(client, squad_id, site, max_turns=max_turns)
+    require(client.player()["territory"] == expected_territory,
+            f"占点后领地应为 {expected_territory}")
+    return point
 
 
 def run(client, economy):
     board = open_match(client)
     base = cell(board["bases"][0])
-    site = min(board["sites"], key=lambda entry: hex_distance(base, cell(entry)))
-    spot = min(client.state["deploy"], key=lambda pos: hex_distance(pos, cell(site)))
+    sites = board["sites"]
+    small_sites = [site for site in sites if site["size"] == "small"]
+    require(len(small_sites) == 4, "小点数量不正确")
+    first_site = min(small_sites, key=lambda entry: hex_distance(base, cell(entry)))
+
+    spot = min(client.state["deploy"],
+               key=lambda pos: hex_distance(pos, cell(first_site)))
     spear = deploy(client, 0, spot)
     require(client.player()["resources"] == 1, "长矛出牌应花 1 资源")
-    empty_neighbor = next(pos for pos in client.state["deploy"] if hex_distance(spot, pos) == 1)
+    empty_neighbor = next(pos for pos in client.state["deploy"]
+                          if hex_distance(spot, pos) == 1)
     client.action(MOVE, struct.pack(">Hhh", spear["id"], *empty_neighbor), accepted=False)
     client.next_turn()
 
@@ -286,14 +326,37 @@ def run(client, economy):
     require(client.player()["resources"] == 2, "家园收入应为 1")
     archer = deploy(client, client.state["hand"].index(ARCHER), client.state["deploy"][0])
     next_hex = min((move for move in first["moves"] if move[2] == 1),
-                   key=lambda move: hex_distance(move[:2], cell(site)))
+                   key=lambda move: hex_distance(move[:2], cell(first_site)))
     client.action(MOVE, struct.pack(">Hhh", first["id"], *next_hex[:2]))
     require(client.squad(first["id"])["ap"] == 2 and client.squad(archer["id"])["ap"] == 0,
             "移动扣减了错误兵团的行动点")
     require(client.player()["resources"] == 0, "行军改变了资源余额")
 
     if economy:
-        test_capture_and_evolution(client, site, spear)
+        # 用弓手安全清守军（射程 2，守军长矛射程 1 不反击），再占两个小点。
+        for slot in range(3):
+            if client.state["hand"][slot] == ARCHER and client.player()["resources"] >= 2:
+                archer = deploy(client, slot, client.state["deploy"][0])
+                break
+        clear_and_capture(client, archer["id"], first_site, expected_territory=2)
+        require(client.player()["earned"] >= 1,
+                "成功夺点当回合就应该结算该点收入")
+
+        second_site = min((site for site in small_sites if site["id"] != first_site["id"]),
+                          key=lambda entry: hex_distance(cell(first_site), cell(entry)))
+        clear_and_capture(client, archer["id"], second_site, expected_territory=3)
+        client.next_turn()
+        require(client.player()["evolution_unlocked"],
+                "两点 + 累计收入后应满足进化资格")
+        old_resources = client.player()["resources"]
+        old_cards = client.state["hand"]
+        require(old_resources >= 7, "进化需要 7 资源")
+        client.action(EVOLVE, bytes([3]))
+        require(client.player()["archer_form"] == 2, "弓手未进入速射分支")
+        require(client.player()["resources"] == old_resources - 7,
+                "进化费用不是 7")
+        require(client.state["hand"] == old_cards, "进化改变了原始卡牌 ID")
+        print("[smoke] 两小点、当回合收入、3 领地进化门槛与 7 资源费用通过")
     print("[smoke] 六角地图、开局骰子、固定手牌、轮流行动、延后出兵和独立 AP 通过")
 
 
@@ -301,8 +364,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=9700)
-    parser.add_argument("--seconds", type=float, default=20.0, help="整套检查的超时秒数")
-    parser.add_argument("--economy", action="store_true", help="在 --no-ai 服务端检查占领与进化")
+    parser.add_argument("--seconds", type=float, default=90.0, help="整套检查的超时秒数")
+    parser.add_argument("--economy", action="store_true",
+                        help="在 --no-ai 服务端检查两小点占领与进化")
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
     try:

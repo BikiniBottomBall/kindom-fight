@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <queue>
@@ -38,15 +39,59 @@ constexpr int kMapCells = kHexCols * kHexRows;
 }
 
 // 默认地图：四个核心与九个资源点的坐标由文件契约固定。
+// 33×25 odd-r：核心在四角；四个小点在角内，五个大点组成中央十字。
 constexpr std::array<std::array<int, 2>, kHexPlayers> kCoreOffsets{{
-    {3, 3}, {21, 3}, {3, 15}, {21, 15},
+    {3, 3}, {29, 3}, {3, 21}, {29, 21},
 }};
 
-// 物理对称：奇数行右移半格，镜像轴 x=12.5 → 7 的镜像为 18。
 // 前四个是靠近各家基地的角位据点（小点）；后五个是中央/边中大点。
 constexpr std::array<std::array<int, 2>, 9> kSiteOffsets{{
-    {7, 6}, {18, 6}, {7, 12}, {18, 12}, {12, 3}, {12, 15}, {3, 9}, {21, 9}, {12, 9},
+    {9, 5}, {23, 5}, {9, 19}, {23, 19}, {16, 9}, {16, 15}, {6, 12}, {26, 12}, {16, 12},
 }};
+
+// 固定地形底图：0 平地 / 1 岩石 / 2 林地 / 3 高地 / 4 河流 / 5 湖泊 / 6 桥 / 7 浅滩。
+// 两行河流（7/17）把四角家园与中央大点区分开，桥/浅滩提供过河点；森林/岩石/
+// 高地对称铺在中央战区，保证远程遮挡与高差规则有真实地形可用。
+constexpr const char* kDefaultTerrainRows[kHexRows] = {
+    ".................................",
+    ".................................",
+    ".................................",
+    ".................................",
+    ".................................",
+    ".....FF...................FF.....",
+    ".....FF...................FF.....",
+    "~~~~~~~~b~~~~~=~~~=~~~~~b~~~~~~~~",
+    ".................................",
+    "....R....HHL.........LHH....R....",
+    "....R....H...H.....H...H....R....",
+    ".............H.....H.............",
+    "............RR.....RR............",
+    ".............H.....H.............",
+    "....R....H...H.....H...H....R....",
+    "....R....HHL.........LHH....R....",
+    ".................................",
+    "~~~~~~~~b~~~~~=~~~=~~~~~b~~~~~~~~",
+    ".....FF...................FF.....",
+    ".....FF...................FF.....",
+    ".................................",
+    ".................................",
+    ".................................",
+    ".................................",
+    ".................................",
+};
+
+[[nodiscard]] std::uint8_t terrain_from_char(char value) {
+    switch (value) {
+        case 'R': return kHexTerrainRock;
+        case 'F': return kHexTerrainForest;
+        case 'H': return kHexTerrainHighland;
+        case '~': return kHexTerrainRiver;
+        case 'L': return kHexTerrainLake;
+        case 'b': return kHexTerrainBridge;
+        case '=': return kHexTerrainFord;
+        default: return kHexTerrainPlain;
+    }
+}
 
 // 大点的弓兵守军放在中心旁边。规则：取离地图中心最近的可通行邻居，
 // 平手按行优先，保证左右/上下大点镜像后站位同样偏向地图中央，对近邻基地公平。
@@ -66,6 +111,26 @@ constexpr std::array<std::array<int, 2>, 9> kSiteOffsets{{
         }
     }
     return found ? best : center;
+}
+
+// cube 坐标（q, r, s=-q-r）按“到最近整点”取整；并列时固定先修 q、再 r、再 s。
+[[nodiscard]] Axial cube_round(double q, double r) {
+    const double s = -q - r;
+    double rq = std::round(q);
+    double rr = std::round(r);
+    double rs = std::round(s);
+    const double dq = std::abs(rq - q);
+    const double dr = std::abs(rr - r);
+    const double ds = std::abs(rs - s);
+    if (dq > dr && dq > ds) {
+        rq = -rr - rs;
+    } else if (dr > ds) {
+        rr = -rq - rs;
+    } else {
+        rs = -rq - rr;
+    }
+    (void)rs;
+    return Axial{static_cast<int>(rq), static_cast<int>(rr)};
 }
 
 }  // namespace
@@ -125,14 +190,22 @@ bool HexMap::passable(Axial cell) const {
     if (!in_bounds(cell)) return false;
     const auto offset = axial_to_offset(cell);
     const std::size_t index = static_cast<std::size_t>(offset[1] * cols + offset[0]);
-    return index < terrain.size() && terrain[index] == 0;
+    return index < terrain.size() && hex_terrain_cost(terrain[index]) > 0;
 }
 
 std::uint8_t HexMap::at(Axial cell) const {
-    if (!in_bounds(cell)) return 1;
+    if (!in_bounds(cell)) return kHexTerrainRock;
     const auto offset = axial_to_offset(cell);
     const std::size_t index = static_cast<std::size_t>(offset[1] * cols + offset[0]);
-    return index < terrain.size() ? terrain[index] : 1;
+    return index < terrain.size() ? terrain[index]
+                                  : static_cast<std::uint8_t>(kHexTerrainRock);
+}
+
+std::uint8_t HexMap::rotation_at(Axial cell) const {
+    if (!in_bounds(cell)) return 0;
+    const auto offset = axial_to_offset(cell);
+    const std::size_t index = static_cast<std::size_t>(offset[1] * cols + offset[0]);
+    return index < terrain_rotation.size() ? terrain_rotation[index] : 0;
 }
 
 void HexMap::set(Axial cell, std::uint8_t value) {
@@ -142,11 +215,28 @@ void HexMap::set(Axial cell, std::uint8_t value) {
     if (index < terrain.size()) terrain[index] = value;
 }
 
+void HexMap::set_rotation(Axial cell, std::uint8_t value) {
+    if (!in_bounds(cell)) return;
+    const auto offset = axial_to_offset(cell);
+    const std::size_t index = static_cast<std::size_t>(offset[1] * cols + offset[0]);
+    if (index < terrain_rotation.size()) terrain_rotation[index] = value;
+}
+
 HexMap make_default_map() {
     HexMap map;
     map.cols = kHexCols;
     map.rows = kHexRows;
-    map.terrain.assign(static_cast<std::size_t>(kMapCells), 0);
+    map.terrain.assign(static_cast<std::size_t>(kMapCells), kHexTerrainPlain);
+    map.terrain_rotation.assign(static_cast<std::size_t>(kMapCells), 0);
+    for (int row = 0; row < kHexRows; ++row) {
+        const char* line = kDefaultTerrainRows[row];
+        for (int col = 0; col < kHexCols; ++col) {
+            map.terrain[static_cast<std::size_t>(row * kHexCols + col)] =
+                terrain_from_char(line[col]);
+            // 当前直线河段沿世界 X，旋转 0；平行数组仍完整下发。
+            map.terrain_rotation[static_cast<std::size_t>(row * kHexCols + col)] = 0;
+        }
+    }
     return map;
 }
 
@@ -157,7 +247,7 @@ std::vector<HexReach> hex_bfs(const HexMap& map, Axial start, int max_cost,
     const int cols = map.cols;
     const int rows = map.rows;
     const std::size_t cells = static_cast<std::size_t>(cols * rows);
-    std::vector<int> cost(cells, -1);
+    std::vector<int> cost(cells, INT_MAX);
 
     const auto index_of = [cols](Axial cell) {
         const auto offset = axial_to_offset(cell);
@@ -170,21 +260,29 @@ std::vector<HexReach> hex_bfs(const HexMap& map, Axial start, int max_cost,
         return index < blocked.size() && blocked[index] != 0;
     };
 
-    std::queue<Axial> frontier;
-    cost[static_cast<std::size_t>(index_of(start))] = 0;
-    frontier.push(start);
+    using Node = std::pair<int, int>;  // (cost, offset index)
+    std::priority_queue<Node, std::vector<Node>, std::greater<Node>> frontier;
+    const int start_index = index_of(start);
+    cost[static_cast<std::size_t>(start_index)] = 0;
+    frontier.push({0, start_index});
     while (!frontier.empty()) {
-        const Axial current = frontier.front();
+        const auto [current_cost, current_index] = frontier.top();
         frontier.pop();
-        const int current_cost = cost[static_cast<std::size_t>(index_of(current))];
+        if (current_cost != cost[static_cast<std::size_t>(current_index)]) continue;
+        const int col = current_index % cols;
+        const int row = current_index / cols;
+        const Axial current = offset_to_axial(col, row);
         if (current_cost >= max_cost) continue;
         for (const Axial direction : kHexDirections) {
             const Axial next{current.q + direction.q, current.r + direction.r};
             if (!map.passable(next) || blocked_at(next)) continue;
-            const std::size_t index = static_cast<std::size_t>(index_of(next));
-            if (cost[index] != -1) continue;
-            cost[index] = current_cost + 1;
-            frontier.push(next);
+            const int step = hex_terrain_cost(map.at(next));
+            const int next_cost = current_cost + step;
+            if (next_cost > max_cost) continue;
+            const int next_index = index_of(next);
+            if (next_cost >= cost[static_cast<std::size_t>(next_index)]) continue;
+            cost[static_cast<std::size_t>(next_index)] = next_cost;
+            frontier.push({next_cost, next_index});
         }
     }
 
@@ -192,9 +290,8 @@ std::vector<HexReach> hex_bfs(const HexMap& map, Axial start, int max_cost,
     for (int row = 0; row < rows; ++row) {
         for (int col = 0; col < cols; ++col) {
             const Axial cell = offset_to_axial(col, row);
-            const int distance =
-                cost[static_cast<std::size_t>(index_of(cell))];
-            if (distance > 0) out.push_back(HexReach{cell, distance});
+            const int distance = cost[static_cast<std::size_t>(index_of(cell))];
+            if (distance > 0 && distance != INT_MAX) out.push_back(HexReach{cell, distance});
         }
     }
     // 保持起点在第一位，其余按行优先排序（调用方语义：out[0] 一定是起点）。
@@ -204,6 +301,48 @@ std::vector<HexReach> hex_bfs(const HexMap& map, Axial start, int max_cost,
         });
     }
     return out;
+}
+
+std::vector<Axial> hex_line_between(Axial from, Axial to) {
+    std::vector<Axial> out;
+    const int distance = hex_distance(from, to);
+    if (distance <= 1) return out;
+    // 端点规范化，保证 from<->to 得到同一组中间格；夹边由 cube_round 固定取整。
+    if (offset_less(to, from)) std::swap(from, to);
+    out.reserve(static_cast<std::size_t>(distance - 1));
+    for (int step = 1; step < distance; ++step) {
+        const double t = static_cast<double>(step) / static_cast<double>(distance);
+        const double q = static_cast<double>(from.q) +
+                         (static_cast<double>(to.q) - static_cast<double>(from.q)) * t;
+        const double r = static_cast<double>(from.r) +
+                         (static_cast<double>(to.r) - static_cast<double>(from.r)) * t;
+        const Axial cell = cube_round(q, r);
+        if (out.empty() || out.back() != cell) out.push_back(cell);
+    }
+    return out;
+}
+
+bool hex_has_clear_shot(const HexMap& map, Axial from, Axial to) {
+    for (const Axial cell : hex_line_between(from, to)) {
+        if (map.at(cell) == kHexTerrainRock) return false;
+    }
+    return true;
+}
+
+int hex_terrain_height_at(const HexMap& map, Axial cell) {
+    return hex_terrain_height(map.at(cell));
+}
+
+int hex_effective_range(const HexMap& map, Axial from, Axial to, int base_range) {
+    const int from_height = hex_terrain_height_at(map, from);
+    const int to_height = hex_terrain_height_at(map, to);
+    int range = base_range;
+    if (from_height > to_height) {
+        range += 1;  // 高打低 +1
+    } else if (from_height < to_height) {
+        range -= 1;  // 低打高 -1
+    }
+    return std::max(1, range);
 }
 
 // ---- 开局掷骰 --------------------------------------------------------------
@@ -316,6 +455,10 @@ bool HexMatch::start(const HexConfig& config,
 
     reset();
     config_ = config;
+    if (config_.terrain_override.size() == map_.terrain.size()) {
+        map_.terrain = config_.terrain_override;
+        map_.terrain_rotation.assign(map_.terrain.size(), 0);
+    }
     normal_rounds_ = config.normal_rounds;
     last_round_ = config.normal_rounds + config.overtime_rounds;
     round_ = 1;
@@ -342,6 +485,15 @@ bool HexMatch::start(const HexConfig& config,
         }
         player.turns_taken = 0;
         player.eliminated = false;
+        // 仅单测：允许直接以某个进化形态开局；正常服务端保持 0。
+        if (config.spear_form_override[static_cast<std::size_t>(seat)] == 1 ||
+            config.spear_form_override[static_cast<std::size_t>(seat)] == 2) {
+            player.spear_form = config.spear_form_override[static_cast<std::size_t>(seat)];
+        }
+        if (config.archer_form_override[static_cast<std::size_t>(seat)] == 1 ||
+            config.archer_form_override[static_cast<std::size_t>(seat)] == 2) {
+            player.archer_form = config.archer_form_override[static_cast<std::size_t>(seat)];
+        }
         players_[static_cast<std::size_t>(seat)] = player;
     }
 
@@ -547,7 +699,7 @@ std::vector<Axial> HexMatch::build_cells(int seat) const {
 
     const auto add_region = [&](const std::vector<Axial>& cells) {
         for (const Axial cell : cells) {
-            if (!map_.passable(cell)) continue;
+            if (!can_build_on(map_.at(cell))) continue;
             if (cell_occupied(cell)) continue;
             out.push_back(cell);
         }
@@ -599,21 +751,38 @@ std::vector<MoveOption> HexMatch::moves_for(const HexSquad& squad) const {
     return compute_moves(*live);
 }
 
+bool HexMatch::squad_in_attack_range(const HexSquad& squad, Axial cell) const {
+    const int distance = hex_distance(squad.pos, cell);
+    const bool ranged = squad.card == kHexCardArcher;
+    if (ranged) {
+        return distance <= hex_effective_range(map_, squad.pos, cell, squad.range) &&
+               hex_has_clear_shot(map_, squad.pos, cell);
+    }
+    return distance <= 1;
+}
+
+bool HexMatch::can_build_on(std::uint8_t terrain) const {
+    return hex_buildable_terrain(terrain);
+}
+
 std::vector<Axial> HexMatch::compute_targets(const HexSquad& squad) const {
     std::vector<Axial> out;
-    if (!squad.can_attack || squad.range < 0) return out;
+    if (!squad.can_attack || squad.ap < kHexAttackCost || squad.range < 0) return out;
+    const auto add = [&](Axial cell) {
+        if (squad_in_attack_range(squad, cell)) out.push_back(cell);
+    };
     for (const HexSquad& other : squads_) {
         if (other.owner == squad.owner || other.hp <= 0) continue;
-        if (hex_distance(squad.pos, other.pos) <= squad.range) out.push_back(other.pos);
+        add(other.pos);
     }
     for (const HexTower& tower : towers_) {
         if (tower.owner == squad.owner || tower.hp <= 0) continue;
-        if (hex_distance(squad.pos, tower.pos) <= squad.range) out.push_back(tower.pos);
+        add(tower.pos);
     }
     for (int seat = 0; seat < kHexPlayers; ++seat) {
         const HexPlayer& p = players_[static_cast<std::size_t>(seat)];
         if (p.eliminated || p.hp <= 0 || seat == squad.owner) continue;
-        if (hex_distance(squad.pos, p.core) <= squad.range) out.push_back(p.core);
+        add(p.core);
     }
     std::sort(out.begin(), out.end(), offset_less);
     out.erase(std::unique(out.begin(), out.end()), out.end());
@@ -686,7 +855,7 @@ PlayResult HexMatch::build_arrow(int seat, Axial cell) {
     if (players_[static_cast<std::size_t>(seat)].wallet < kHexArrowCost) {
         return PlayResult::NotEnoughResources;
     }
-    if (!map_.passable(cell) || cell_occupied(cell)) return PlayResult::BadPlacement;
+    if (!can_build_on(map_.at(cell)) || cell_occupied(cell)) return PlayResult::BadPlacement;
 
     int region = -2;
     if (in_home_region(seat, cell)) {
@@ -780,7 +949,7 @@ PlayResult HexMatch::attack(int seat, std::uint16_t squad_id, Axial cell) {
     HexSquad& squad = squads_[static_cast<std::size_t>(index)];
     if (!squad.ready) return PlayResult::SquadUnavailable;
     if (!squad.can_attack) return PlayResult::SquadUnavailable;
-    if (hex_distance(squad.pos, cell) > squad.range) return PlayResult::BadTarget;
+    if (squad.ap < kHexAttackCost) return PlayResult::SquadUnavailable;  // 0 AP 不能攻击
 
     int target_squad = squad_index_at(cell);
     if (target_squad >= 0 && squads_[static_cast<std::size_t>(target_squad)].owner == seat) {
@@ -798,12 +967,14 @@ PlayResult HexMatch::attack(int seat, std::uint16_t squad_id, Axial cell) {
         int core_owner = -1;
         if (core_at(cell, core_owner) && core_owner != seat) target_core = core_owner;
     }
+    // 摆手 / 非法目标：完全在扣 AP 之前返回，不消耗任何行动点。
     if (target_squad < 0 && target_tower < 0 && target_core < 0) return PlayResult::BadTarget;
+    if (!squad_in_attack_range(squad, cell)) return PlayResult::BadTarget;
 
     const int shots = squad.shots;
     const int damage = squad.damage;
-    // 攻击一旦接受：剩余 AP 清零、本回合不能再攻击/移动。
-    squad.ap = 0;
+    // 攻击接受：只扣 1 AP、本回合不能再手动攻击；剩余 AP 仍可移动。
+    squad.ap -= kHexAttackCost;
     squad.can_attack = false;
 
     if (target_squad >= 0) {
@@ -854,8 +1025,9 @@ PlayResult HexMatch::end_turn(int seat) {
 
 void HexMatch::begin_turn(int seat) {
     active_ = seat;
-    apply_income(seat);
+    // 定稿顺序：先结算占领（成功本回合即计收入）→ 发收入 → 刷新解锁。
     run_capture_checks(seat);
+    apply_income(seat);
     refresh_economy(seat);
 
     for (HexTower& tower : towers_) {
@@ -1010,13 +1182,22 @@ void HexMatch::fire_guards(int seat) {
         int best = -1;
         int best_distance = INT_MAX;
         std::uint16_t best_id = 0;
+        const bool ranged = guard.card == kHexCardArcher;
         for (std::size_t i = 0; i < squads_.size(); ++i) {
             const HexSquad& squad = squads_[i];
             if (squad.owner != seat || squad.hp <= 0) continue;
             // 只打站在该守军所属资源点区域内的当前玩家部队。
             if (!in_site_region(guard.guard_site, squad.pos)) continue;
             const int distance = hex_distance(guard.pos, squad.pos);
-            if (distance > guard.range) continue;
+            if (ranged) {
+                // 中立弓手也吃高差与岩石遮挡，和玩家远程兵团同一口径。
+                if (distance > hex_effective_range(map_, guard.pos, squad.pos, guard.range)) {
+                    continue;
+                }
+                if (!hex_has_clear_shot(map_, guard.pos, squad.pos)) continue;
+            } else if (distance > 1) {
+                continue;
+            }
             if (distance < best_distance ||
                 (distance == best_distance && squad.id < best_id)) {
                 best = static_cast<int>(i);
@@ -1043,7 +1224,9 @@ void HexMatch::fire_towers(int seat) {
             const HexSquad& squad = squads_[i];
             if (squad.hp <= 0 || squad.owner == seat) continue;
             const int distance = hex_distance(tower.pos, squad.pos);
-            if (distance > kHexArrowRange) continue;
+            // 箭塔保持自己的射程；高度修正只对远程兵团，岩石仍然遮挡。
+            if (distance > tower.range) continue;
+            if (!hex_has_clear_shot(map_, tower.pos, squad.pos)) continue;
             if (distance < best_distance ||
                 (distance == best_distance &&
                  (squad.owner < best_owner ||
@@ -1175,17 +1358,19 @@ void HexMatch::refresh_economy(int seat) {
     HexPlayer& player_state = players_[static_cast<std::size_t>(seat)];
     if (player_state.eliminated) {
         player_state.territory = 0;
+        player_state.evolution_unlocked = false;
         return;
     }
+    // 领地 = 家园 1 + 实占资源点 1；丢点立即扣（伤害/易主路径也会调用本函数）。
     player_state.territory = kHexHomeTerritory + owned_site_count(seat);
     if (player_state.territory >= kHexPassiveTerritory &&
         player_state.earned >= kHexPassiveEarned) {
         player_state.passive_unlocked = true;  // 粘性：解锁后永不回退
     }
-    if (player_state.territory >= kHexEvolutionTerritory &&
-        player_state.earned >= kHexEvolutionEarned) {
-        player_state.evolution_unlocked = true;
-    }
+    // 进化资格是当前资格：丢点会回退；已选形态与累计 earned 不回退。
+    player_state.evolution_unlocked =
+        player_state.territory >= kHexEvolutionTerritory &&
+        player_state.earned >= kHexEvolutionEarned;
 }
 
 void HexMatch::refill_hand(int seat) {

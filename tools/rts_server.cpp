@@ -74,7 +74,7 @@ void print_usage() {
         "Usage: kingdom_fight_server [--port N] [--timeout SEC] [--no-ai]\n"
         "                            [--ai-level easy|normal|hard] [--seed N]\n"
         "                            [--rounds N] [--overtime-rounds N] [--fast]\n"
-        "  default: 16 normal rounds + 8 overtime rounds, 25x19 odd-r hex map,\n"
+        "  default: 16 normal rounds + 8 overtime rounds, 33x25 odd-r hex map,\n"
         "  WELCOME mode byte 3 (build hex-1).\n"
         "  --no-ai auto-passes non-human turns (for TCP smoke tests).\n"
         "  --fast sets 4 normal + 2 overtime rounds (only when --rounds is absent).\n");
@@ -269,7 +269,7 @@ int main(int argc, char** argv) {
 
     std::printf("[rts] ========================================================\n");
     std::printf("[rts]  HEX TURN SERVER  mode=3  build=%s\n", kBuildStamp.c_str());
-    std::printf("[rts]  map=25x19 odd-r  rounds=%d+%d  ai=%s\n", normal_rounds,
+    std::printf("[rts]  map=33x25 odd-r  rounds=%d+%d  ai=%s\n", normal_rounds,
                 overtime_rounds, use_ai ? "on" : "off");
     std::printf("[rts]  clients must see WELCOME mode byte 3; other modes = stale build\n");
     std::printf("[rts]  AI turns run as compact batches; gameplay never depends on wall clock\n");

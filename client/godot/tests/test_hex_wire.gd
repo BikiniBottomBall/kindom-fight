@@ -19,12 +19,13 @@ func _initialize() -> void:
 func _run() -> void:
 	_check_welcome()
 	_check_map()
-	_check_legacy_map_sites()
+	_check_legacy_map()
 	_check_snapshot()
 	_check_action_reply()
 	_check_commands()
 	_check_version_mismatches()
 	_check_welcome_short()
+	_check_terrain_rules()
 
 
 func _check_welcome() -> void:
@@ -55,31 +56,50 @@ func _check_welcome_short() -> void:
 func _check_map() -> void:
 	var parsed := HexWire.parse_map(Fixture.map_bytes())
 	_ok(bool(parsed.ok), "Map JSON 应解析成功")
-	_eq(int(parsed.cols), 25, "cols 25")
-	_eq(int(parsed.rows), 19, "rows 19")
+	_eq(int(parsed.cols), 33, "cols 33")
+	_eq(int(parsed.rows), 25, "rows 25")
 	_eq(str(parsed.layout), "odd-r", "layout odd-r")
-	_eq((parsed.terrain as Array).size(), 25 * 19, "terrain 475 格")
+	_eq((parsed.terrain as Array).size(), 33 * 25, "terrain 825 格")
 	_eq((parsed.bases as Array).size(), 4, "4 个核心")
 	_eq((parsed.sites as Array).size(), 9, "9 个资源点")
 	_eq(int(parsed.home_radius), 2, "home_radius 2")
 	_eq(int(parsed.site_radius), 1, "site_radius 1")
 	_eq(int(parsed.bases[0].q), 3, "核心 (3,3)")
-	_eq(int(parsed.bases[3].r), 15, "核心 (21,15)")
+	_eq(int(parsed.bases[3].r), 21, "核心 (29,21)")
 	_eq(int(parsed.alliances[1]), 1, "座次颜色映射")
 	_eq(str(parsed.sites[8].size), "large", "大资源点 size=large")
 	_eq(int(parsed.sites[8].income), 2, "大资源点收入 2")
 	_eq(str(parsed.sites[0].size), "small", "小资源点 size=small")
 	_eq(int(parsed.sites[0].income), 1, "小资源点收入 1")
+	_ok(bool(parsed.has_rules), "统一地图带 rules")
+	_eq((parsed.rules.terrain_costs as Array), [1, 0, 2, 1, 0, 0, 1, 2],
+		"rules.terrain_costs 原样保留")
+	_eq(int(parsed.rules.evolution_territory), 3, "新进化门槛领地 3")
+	_eq(int(parsed.rules.card_costs["41"]), 2, "card_costs 41=2")
+	_eq((parsed.terrain_rotation as Array).size(), 33 * 25, "terrain_rotation 补齐 825 项")
+	_eq(int(parsed.terrain_rotation[18 * 33 + 6 + 3]), 3, "展示带高地旋转 3")
+	_eq(int(parsed.terrain_rotation[0]), 0, "无旋转格默认 0")
+	# 八种地形都在夹具里，并且 0..7 全部被接受。
+	var seen := {}
+	for value in parsed.terrain:
+		seen[int(value)] = true
+	for kind in range(8):
+		_ok(seen.has(kind), "夹具包含地形 %d" % kind)
 
 
-func _check_legacy_map_sites() -> void:
-	var legacy := []
-	for site in Fixture.SITES:
-		legacy.append({"id": int(site.id), "q": int(site.q), "r": int(site.r)})
-	var parsed := HexWire.parse_map(Fixture.map_bytes({"sites": legacy}))
-	_ok(bool(parsed.ok), "旧 Map.sites 没有 size/income 仍可解析")
+func _check_legacy_map() -> void:
+	var parsed := HexWire.parse_map(Fixture.legacy_map_bytes())
+	_ok(bool(parsed.ok), "旧 25×19 Map 无 rules 仍可解析")
+	_eq((parsed.terrain as Array).size(), 25 * 19, "旧地图 475 格")
+	_ok(not bool(parsed.has_rules), "旧地图标记 has_rules=false")
+	_eq(int(parsed.rules.evolution_territory), 2, "旧回退进化门槛仍是领地 2")
+	_eq((parsed.rules.terrain_costs as Array).slice(0, 2), [1, 0],
+		"旧回退地形成本保持 0/1 口径")
 	_eq(str(parsed.sites[8].size), "small", "旧协议缺省按小点")
 	_eq(int(parsed.sites[8].income), 1, "旧协议缺省收入 1")
+	_eq((parsed.terrain_rotation as Array).size(), 25 * 19, "旧地图旋转全 0")
+	_ok(not HexRules.terrain_passable(parsed, 14, 6), "旧地形 1 仍是不可通行")
+	_ok(HexRules.terrain_passable(parsed, 3, 3), "旧地形 0 可通行")
 
 
 func _check_snapshot() -> void:
@@ -157,6 +177,26 @@ func _check_version_mismatches() -> void:
 	_ok(not bool(site_income.ok), "非法 site.income 必须拒绝")
 	var terrain := HexWire.parse_map(Fixture.map_bytes({"terrain": [0, 1]}))
 	_ok(not bool(terrain.ok), "terrain 数量不匹配必须拒绝")
+	var terrain_range := Fixture.map_data()
+	terrain_range.terrain[0] = 8
+	_ok(not bool(HexWire.parse_map(JSON.stringify(terrain_range).to_utf8_buffer()).ok),
+		"terrain 8 必须拒绝")
+	var rotation_range := Fixture.map_data()
+	rotation_range.terrain_rotation[0] = 6
+	_ok(not bool(HexWire.parse_map(JSON.stringify(rotation_range).to_utf8_buffer()).ok),
+		"terrain_rotation 6 必须拒绝")
+	var rotation_size := Fixture.map_data()
+	rotation_size.terrain_rotation = [0, 1]
+	_ok(not bool(HexWire.parse_map(JSON.stringify(rotation_size).to_utf8_buffer()).ok),
+		"terrain_rotation 数量不匹配必须拒绝")
+	var bad_costs := Fixture.RULES.duplicate(true)
+	bad_costs.terrain_costs = [1, 0]
+	_ok(not bool(HexWire.parse_map(Fixture.map_bytes({"rules": bad_costs})).ok),
+		"terrain_costs 不是 8 项必须拒绝")
+	var bad_card_costs := Fixture.RULES.duplicate(true)
+	bad_card_costs.card_costs = {"40": -1}
+	_ok(not bool(HexWire.parse_map(Fixture.map_bytes({"rules": bad_card_costs})).ok),
+		"负 card_costs 必须拒绝")
 	var snap_version := HexWire.parse_snapshot(Fixture.snapshot_bytes({"version": 2}))
 	_ok(not bool(snap_version.ok), "Snapshot version 2 必须拒绝")
 	var hand := HexWire.parse_snapshot(Fixture.snapshot_bytes({"hand": [40, 41]}))
@@ -165,6 +205,35 @@ func _check_version_mismatches() -> void:
 	_ok(not bool(players.ok), "玩家不是 4 家必须拒绝")
 	var error := HexWire.parse_error_text(Fixture.error_bytes("old server"))
 	_eq(error, "old server", "108 仍是二进制长度前缀文本")
+
+
+func _check_terrain_rules() -> void:
+	var parsed := HexWire.parse_map(Fixture.map_bytes())
+	var cost_expect := {0: 1, 1: 0, 2: 2, 3: 1, 4: 0, 5: 0, 6: 1, 7: 2}
+	var showcase := {0: 6, 1: 7, 2: 8, 3: 9, 4: 10, 5: 11, 6: 12, 7: 13}
+	for kind in range(8):
+		var cell := Vector2i(showcase[kind], 18)
+		_eq(HexRules.terrain_at(parsed, cell.x, cell.y), kind,
+			"展示带地形 %d" % kind)
+		_eq(HexRules.terrain_cost(parsed, cell.x, cell.y), cost_expect[kind],
+			"地形 %d 权威成本" % kind)
+		_eq(HexRules.terrain_passable(parsed, cell.x, cell.y),
+			cost_expect[kind] > 0, "地形 %d 可通行判定" % kind)
+	_ok(HexRules.terrain_label(parsed, 8, 18).contains("林地 · 移动成本 2"),
+		"林地 hover 显示成本 2，不误判不可通行")
+	_ok(HexRules.terrain_label(parsed, 12, 18).contains("桥 · 移动成本 1"),
+		"桥 hover 显示可通行")
+	_ok(HexRules.terrain_label(parsed, 13, 18).contains("浅滩 · 移动成本 2"),
+		"浅滩 hover 显示成本 2")
+	_ok(HexRules.terrain_label(parsed, 7, 18).contains("岩石 · 不可通行"),
+		"岩石 hover 显示不可通行")
+	_ok(not HexRules.terrain_label(parsed, 8, 18).contains("旋转"),
+		"旋转不进入用户文案")
+	_eq(HexRules.card_cost(parsed, HexRules.CARD_SPEAR), 1, "rules 卡费 40=1")
+	_eq(HexRules.card_cost(parsed, HexRules.CARD_ARCHER), 2, "rules 卡费 41=2")
+	_eq(HexRules.arrow_cost(parsed), 2, "rules 箭塔 2")
+	_eq(HexRules.capture_checks(parsed), 2, "rules 占领检查 2")
+	_eq(HexRules.attack_cost(parsed), 1, "rules 攻击 1 AP")
 
 
 func _eq_hex(actual: PackedByteArray, expected_hex: String, what: String) -> void:

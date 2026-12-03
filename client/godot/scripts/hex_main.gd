@@ -57,6 +57,7 @@ var sent_actions: Array = []
 var reconnect_token := 0
 var _last_hover := Vector2i(-1, -1)
 var _result_shown := false
+var _attack_unit_id := -1
 
 # ---- 节点 ----
 var hud_root: Control
@@ -485,7 +486,7 @@ func _build_hud() -> void:
 	fit_button.position = Vector2(1214, TOOLBAR_TOP + 100)
 	fit_button.size = Vector2(56, 34)
 	fit_button.add_theme_font_size_override("font_size", 13)
-	fit_button.tooltip_text = "缩放到整张 25×19 六边形地图"
+	fit_button.tooltip_text = "缩放到整张六边形地图"
 	UIStyle.style_button(fit_button)
 	fit_button.pressed.connect(func() -> void: board.reset_view())
 	hud_root.add_child(fit_button)
@@ -743,9 +744,10 @@ func _on_map(payload: PackedByteArray) -> void:
 	connection_label.text = "build %s" % build_stamp
 	if not snapshot.is_empty():
 		_refresh_hud()
-	print("[client] Map %dx%d layout=%s bases=%d sites=%d" % [
+	print("[client] Map %dx%d layout=%s bases=%d sites=%d has_rules=%s" % [
 		int(map_data.cols), int(map_data.rows), str(map_data.layout),
-		(map_data.bases as Array).size(), (map_data.sites as Array).size()])
+		(map_data.bases as Array).size(), (map_data.sites as Array).size(),
+		str(map_data.get("has_rules", false))])
 
 
 func _on_snapshot(payload: PackedByteArray) -> void:
@@ -771,6 +773,12 @@ func _on_snapshot(payload: PackedByteArray) -> void:
 	board.set_snapshot(snapshot)
 	_refresh_hud()
 	_detect_result_and_audio(previous)
+	if _attack_unit_id >= 0:
+		if selected_unit_id == _attack_unit_id:
+			var continued := _selected_unit()
+			if not continued.is_empty():
+				hint_label.text = "攻击已结算 · 剩余 %d AP · 可继续移动" % int(continued.ap)
+		_attack_unit_id = -1
 	if not _result_shown:
 		result_panel.visible = false
 	if int(snapshot.revision) >= 0 and not _result_shown:
@@ -802,6 +810,7 @@ func _on_action_reply(payload: PackedByteArray) -> void:
 		_show_toast("%s 已被服务端接受" % name)
 		status_label.text = "%s 已接受，等待状态同步" % name
 	else:
+		_attack_unit_id = -1
 		var message := str(reply.message)
 		if message == "":
 			message = "result %d" % last_ack_result
@@ -971,7 +980,8 @@ func _refresh_economy() -> void:
 		int(player.get("resources", 0)), int(player.get("earned", 0))]
 	resources_label.add_theme_color_override("font_color",
 		Color("#9fe7ff") if _can_act() else Color("#7f93a8"))
-	territory_label.text = "领地 %d · 资源点 %d/9 · 箭塔 %d" % [territory, site_count, towers]
+	territory_label.text = "领地 %d · 资源点 %d/%d · 箭塔 %d" % [territory, site_count,
+		maxi(1, (map_data.get("sites", []) as Array).size()), towers]
 	deck_label.text = "手牌 %d/3 · 牌堆 %d · 固定牌组 6（长矛/弓手）" % [
 		hand.size(), int(snapshot.get("deck_count", 0))]
 	cap_label.text = "箭塔上限 %d（每块己方区域 1）· 施工 %d · 已完成 %d" % [
@@ -979,8 +989,8 @@ func _refresh_economy() -> void:
 
 
 func _refresh_evolution() -> void:
-	var passive := HexRules.passive_state(snapshot, my_player)
-	var evolution := HexRules.evolution_state(snapshot, my_player)
+	var passive := HexRules.passive_state(snapshot, my_player, map_data)
+	var evolution := HexRules.evolution_state(snapshot, my_player, map_data)
 	passive_label.text = passive.label + ((" · " + str(passive.reason))
 		if str(passive.reason) != "" else "")
 	passive_label.add_theme_color_override("font_color",
@@ -989,6 +999,8 @@ func _refresh_evolution() -> void:
 	evolution_label.text = "%s · 长矛 %s / 弓手 %s" % [
 		evolution.label, HexRules.form_name_for(player, "spear"),
 		HexRules.form_name_for(player, "archer")]
+	if str(evolution.reason) != "":
+		evolution_label.text += " · " + str(evolution.reason)
 	evolution_label.add_theme_color_override("font_color",
 		Color("#8ce3c4") if bool(evolution.unlocked) else Color("#ffc46b"))
 	for species in ["spear", "archer"]:
@@ -999,7 +1011,7 @@ func _refresh_evolution() -> void:
 				HexRules.form_name_for(player, species)]
 	for branch in HexRules.BRANCHES:
 		var id := int(branch.id)
-		var state := HexRules.branch_state(snapshot, my_player, id)
+		var state := HexRules.branch_state(snapshot, my_player, id, map_data)
 		var button: Button = branch_buttons[id]
 		var selected := bool(state.selected)
 		button.text = str(branch.name) + ("  ✓" if selected else "")
@@ -1030,10 +1042,10 @@ func _refresh_hand() -> void:
 			view.modulate = Color(0.5, 0.54, 0.6, 0.6)
 			view.tooltip_text = "空手牌槽"
 			continue
-		var info := HexRules.card_info(id, snapshot, my_player)
+		var info := HexRules.card_info(id, snapshot, my_player, map_data)
 		view.set_card(info)
 		view.set_selected(slot == selected_slot)
-		var cost := HexRules.card_cost(id)
+		var cost := HexRules.card_cost(map_data, id)
 		var affordable := resources >= cost
 		view.modulate = Color.WHITE if (affordable and _can_act()) else Color(0.58, 0.62, 0.7)
 		view.tooltip_text = "%s · 部署花费 %d 资源 · 槽位固定" % [str(info.name), cost]
@@ -1045,26 +1057,40 @@ func _refresh_unit_panel() -> void:
 	var unit := _selected_unit()
 	if unit.is_empty():
 		unit_title.text = "未选择兵团"
-		unit_stats.text = "点击己方兵团：绿色格移动，红色格攻击。\n每支兵团有独立行动点，不共享。"
+		unit_stats.text = "点击己方兵团：绿色格移动，红色格攻击。\n绿格数字是移动成本；每支兵团有独立行动点。"
 		return
 	var owner := int(unit.owner)
 	var player := _player(owner)
 	var species := HexRules.species_for_card(int(unit.card))
 	var unit_name := HexRules.form_name_for(player, species)
+	var attack_cost := HexRules.attack_cost(map_data)
 	unit_title.text = "%s兵团 #%d%s" % [unit_name, int(unit.id),
 		"（你）" if owner == my_player else "（敌方）"]
 	unit_title.add_theme_color_override("font_color",
 		_my_color(owner) if owner == my_player else Color("#ff9c91"))
-	unit_stats.text = "生命 %d/%d · %s\n独立行动点 %d/%d · %s\n射程 %d · 伤害 %d · 形态 %s" % [
+	unit_stats.text = "生命 %d/%d · %s\n行动点 %d/%d · 攻击 -%d AP\n射程 %d · 伤害 %d · 形态 %s" % [
 		int(unit.hp), int(unit.max_hp),
 		"已就绪" if bool(unit.ready) else "未就绪",
-		int(unit.ap), int(unit.max_ap),
-		"可攻击" if bool(unit.can_attack) else "本回合不可攻击",
+		int(unit.ap), int(unit.max_ap), attack_cost,
 		int(unit.range), int(unit.damage), HexRules.form_name(
 			int(unit.form)) if int(unit.form) > 0 else "基础"]
-	if owner == my_player and bool(unit.ready) and (unit.moves as Array).is_empty() \
-			and (unit.targets as Array).is_empty():
-		unit_stats.text += "\n本回合无合法移动/攻击目标"
+	if owner == my_player:
+		var actions := []
+		if (unit.moves as Array).size() > 0:
+			actions.append("%d 个移动格" % (unit.moves as Array).size())
+		if bool(unit.can_attack) and (unit.targets as Array).size() > 0:
+			actions.append("%d 个攻击目标" % (unit.targets as Array).size())
+		if (unit.targets as Array).size() > 0 and not bool(unit.can_attack):
+			actions.append("当前不可攻击")
+		if int(unit.ap) <= 0:
+			actions.append("行动点耗尽")
+		unit_stats.text += "\n可用行动：" + (" · ".join(actions) if not actions.is_empty()
+			else "无合法移动/攻击目标")
+		# 旧服务器没有 rules 口径，不能提示“攻击 1 AP 后可继续行军”。
+		if bool(map_data.get("has_rules", false)) and bool(unit.can_attack) \
+				and int(unit.ap) >= attack_cost \
+				and (unit.targets as Array).size() > 0:
+			unit_stats.text += "\n攻击后剩余 %d AP，可继续行军" % (int(unit.ap) - attack_cost)
 
 
 func _my_color(owner: int) -> Color:
@@ -1084,14 +1110,16 @@ func _refresh_actions() -> void:
 		end_turn_button.text = "等待开始"
 	var resources := int(_player(my_player).get("resources", 0))
 	var build_cells: Array = snapshot.get("build", [])
-	build_button.disabled = not can or resources < 2 or build_cells.is_empty()
+	var arrow_cost := HexRules.arrow_cost(map_data)
+	build_button.disabled = not can or resources < arrow_cost or build_cells.is_empty()
 	build_button.set_pressed_no_signal(build_mode)
-	if can and resources < 2:
-		build_button.tooltip_text = "资源不足：箭塔需要 2"
+	build_button.text = "建造箭塔 · %d 资源" % arrow_cost
+	if can and resources < arrow_cost:
+		build_button.tooltip_text = "资源不足：箭塔需要 %d" % arrow_cost
 	elif can and build_cells.is_empty():
 		build_button.tooltip_text = "没有合法建造点（每块己方区域 1 座）"
 	else:
-		build_button.tooltip_text = "在绿色己方空地建造箭塔 · 2 资源 · 施工到下一次己方回合开始"
+		build_button.tooltip_text = "在绿色己方空地建造箭塔 · %d 资源 · 施工到下一次己方回合开始" % arrow_cost
 	cancel_button.disabled = selected_slot < 0 and selected_unit_id < 0 and not build_mode
 	rematch_button.disabled = int(snapshot.get("winner", -2)) == -2
 
@@ -1103,9 +1131,18 @@ func _refresh_hover() -> void:
 		hover_info.text = ""
 		return
 	var cell: Vector2i = board.hover_hex
-	var parts := ["%s%d,%d" % ["格子 ", cell.x, cell.y]]
-	if HexRules.terrain_at(map_data, cell.x, cell.y) != 0:
-		parts.append("不可通行地形")
+	var parts := ["%s%d,%d" % ["格子 ", cell.x, cell.y],
+		HexRules.terrain_label(map_data, cell.x, cell.y)]
+	var selected := _selected_unit()
+	if not selected.is_empty():
+		for move in selected.moves:
+			if int(move.x) == cell.x and int(move.y) == cell.y:
+				parts.append("移动到此处消耗 %d AP" % int(move.z))
+				break
+		for target in selected.targets:
+			if target == cell:
+				parts.append("攻击目标 · 消耗 %d AP" % HexRules.attack_cost(map_data))
+				break
 	for site in map_data.get("sites", []):
 		if int(site.q) == cell.x and int(site.r) == cell.y:
 			var state := HexRules.site_state(snapshot, int(site.id))
@@ -1136,7 +1173,8 @@ func _site_caption(state: Dictionary) -> String:
 	if bool(state.get("contested", false)):
 		return "争夺中 · 暂停"
 	if capturer >= 0 and progress > 0:
-		return "%s占领 %d/2" % [HexRules.faction_name(capturer), progress]
+		return "%s占领 %d/%d" % [HexRules.faction_name(capturer), progress,
+			HexRules.capture_checks(map_data)]
 	if owner >= 0:
 		return "%s持有" % HexRules.faction_name(owner)
 	return "中立 · 占领得 +1 领地"
@@ -1207,15 +1245,13 @@ func _update_overlays() -> void:
 	board.selected_unit_id = selected_unit_id
 	if not unit.is_empty() and int(unit.owner) == my_player:
 		var moves := []
+		var move_costs := {}
 		for move in unit.moves:
 			moves.append(Vector2i(move.x, move.y))
+			move_costs[HexRules.key(move.x, move.y)] = int(move.z)
 		data["moves"] = moves
+		data["move_costs"] = move_costs
 		data["targets"] = (unit.targets as Array).duplicate()
-		var range_cells := []
-		for cell in HexRules.cells_within(int(unit.q), int(unit.r), int(unit.range)):
-			if Vector2i(cell.x, cell.y) != Vector2i(int(unit.q), int(unit.r)):
-				range_cells.append(cell)
-		data["range"] = range_cells
 		data["selected"] = [Vector2i(int(unit.q), int(unit.r))]
 	elif build_mode:
 		data["build"] = (snapshot.get("build", []) as Array).duplicate()
@@ -1242,7 +1278,7 @@ func _on_hand_pressed(slot: int) -> void:
 	if slot < 0 or slot >= hand.size() or int(hand[slot]) < 0:
 		return
 	var id := int(hand[slot])
-	var cost := HexRules.card_cost(id)
+	var cost := HexRules.card_cost(map_data, id)
 	var resources := int(_player(my_player).get("resources", 0))
 	audio.play("click", -10.0)
 	selected_unit_id = -1
@@ -1292,7 +1328,8 @@ func _on_build_pressed() -> void:
 		selected_slot = -1
 		selected_unit_id = -1
 		build_button.set_pressed_no_signal(true)
-		hint_label.text = "点击绿色己方空地建箭塔 · 2 资源 · 施工到下一次己方回合开始"
+		hint_label.text = "点击绿色己方空地建箭塔 · %d 资源 · 施工到下一次己方回合开始" % \
+			HexRules.arrow_cost(map_data)
 	_refresh_hud()
 
 
@@ -1332,13 +1369,22 @@ func _on_hex_clicked(q: int, r: int) -> void:
 		return
 	var unit := _selected_unit()
 	if not unit.is_empty():
+		var attack_cost := HexRules.attack_cost(map_data)
 		for target in unit.targets:
 			if target == cell:
+				if not bool(unit.can_attack) or int(unit.ap) < attack_cost:
+					_show_toast("攻击需要 %d AP（当前 %d），未发送" % [
+						attack_cost, int(unit.ap)])
+					return
 				_send_attack(unit, cell)
 				return
 		for move in unit.moves:
 			if Vector2i(move.x, move.y) == cell:
-				_send_move(unit, cell)
+				if int(unit.ap) < int(move.z):
+					_show_toast("行动点不足：移动到此处需要 %d（当前 %d）" % [
+						int(move.z), int(unit.ap)])
+					return
+				_send_move(unit, cell, int(move.z))
 				return
 		var other := _unit_at(cell)
 		if not other.is_empty():
@@ -1393,8 +1439,8 @@ func _select_unit(unit_id: int) -> void:
 		_refresh_hud()
 		return
 	selected_unit_id = unit_id
-	hint_label.text = "兵团 #%d：绿色格移动 · 红色格攻击 · 独立行动点 %d/%d" % [
-		unit_id, int(unit.ap), int(unit.max_ap)]
+	hint_label.text = "兵团 #%d：绿色格移动（数字=成本）· 红色格攻击 -%d AP · 行动点 %d/%d" % [
+		unit_id, HexRules.attack_cost(map_data), int(unit.ap), int(unit.max_ap)]
 	_refresh_hud()
 
 
@@ -1409,7 +1455,7 @@ func _send_deploy(slot: int, cell: Vector2i) -> void:
 	var hand: Array = snapshot.get("hand", [])
 	if slot < 0 or slot >= hand.size() or int(hand[slot]) < 0:
 		return
-	var cost := HexRules.card_cost(int(hand[slot]))
+	var cost := HexRules.card_cost(map_data, int(hand[slot]))
 	var resources := int(_player(my_player).get("resources", 0))
 	if resources < cost:
 		_show_toast("资源不足：部署需要 %d，当前 %d" % [cost, resources])
@@ -1422,25 +1468,37 @@ func _send_deploy(slot: int, cell: Vector2i) -> void:
 	_update_overlays()
 
 
-func _send_move(unit: Dictionary, cell: Vector2i) -> void:
+func _send_move(unit: Dictionary, cell: Vector2i, move_cost: int) -> void:
+	if int(unit.get("ap", 0)) < move_cost:
+		_show_toast("行动点不足：移动需要 %d（当前 %d），未发送" % [
+			move_cost, int(unit.get("ap", 0))])
+		return
 	pending_command = true
 	_send(HexWire.C2S_MOVE, HexWire.move(int(unit.id), cell.x, cell.y))
-	status_label.text = "移动已发送：兵团 #%d → (%d,%d)" % [int(unit.id), cell.x, cell.y]
+	status_label.text = "移动已发送（消耗 %d AP）：兵团 #%d → (%d,%d)" % [
+		move_cost, int(unit.id), cell.x, cell.y]
 	_refresh_actions()
 	_update_overlays()
 
 
 func _send_attack(unit: Dictionary, cell: Vector2i) -> void:
+	var attack_cost := HexRules.attack_cost(map_data)
+	if not bool(unit.get("can_attack", false)) or int(unit.get("ap", 0)) < attack_cost:
+		_show_toast("攻击需要 %d AP 且本回合可攻击，未发送" % attack_cost)
+		return
 	pending_command = true
+	_attack_unit_id = int(unit.id)
 	_send(HexWire.C2S_ATTACK, HexWire.attack(int(unit.id), cell.x, cell.y))
-	status_label.text = "攻击已发送：兵团 #%d → (%d,%d)" % [int(unit.id), cell.x, cell.y]
+	status_label.text = "攻击已发送（消耗 %d AP）：兵团 #%d → (%d,%d)" % [
+		attack_cost, int(unit.id), cell.x, cell.y]
 	_refresh_actions()
 	_update_overlays()
 
 
 func _send_build(cell: Vector2i) -> void:
-	if int(_player(my_player).get("resources", 0)) < 2:
-		_show_toast("资源不足：箭塔需要 2")
+	var arrow_cost := HexRules.arrow_cost(map_data)
+	if int(_player(my_player).get("resources", 0)) < arrow_cost:
+		_show_toast("资源不足：箭塔需要 %d" % arrow_cost)
 		return
 	pending_command = true
 	_send(HexWire.C2S_BUILD_ARROW, HexWire.build_arrow(cell.x, cell.y))
@@ -1622,10 +1680,24 @@ func _run_uitest() -> void:
 		push_error("[uitest] 没收到 Map 或 Snapshot")
 		get_tree().quit(1)
 		return
-	if int(map_data.cols) != 25 or int(map_data.rows) != 19 \
+	if int(map_data.cols) != 33 or int(map_data.rows) != 25 \
 			or str(map_data.layout) != "odd-r":
-		push_error("[uitest] 地图不是 25×19 odd-r：%sx%s %s" % [
+		push_error("[uitest] 地图不是 33×25 odd-r：%sx%s %s" % [
 			str(map_data.cols), str(map_data.rows), str(map_data.layout)])
+		get_tree().quit(1)
+		return
+	if not bool(map_data.get("has_rules", false)):
+		push_error("[uitest] 统一地图缺少 rules")
+		get_tree().quit(1)
+		return
+	var terrain: Array = map_data.terrain
+	for value in terrain:
+		if int(value) < 0 or int(value) > 7:
+			push_error("[uitest] 地形越界：%s" % str(value))
+			get_tree().quit(1)
+			return
+	if (map_data.rules.terrain_costs as Array).size() != 8:
+		push_error("[uitest] rules.terrain_costs 不是 8 项")
 		get_tree().quit(1)
 		return
 	if (map_data.bases as Array).size() != 4 or (map_data.sites as Array).size() != 9:
@@ -1644,8 +1716,8 @@ func _run_uitest() -> void:
 		push_error("[uitest] 掷骰记录少于 4 条")
 		get_tree().quit(1)
 		return
-	print("[uitest] WELCOME/map %dx%d odd-r/9 sites/4 rolls 通过" % [
-		int(map_data.cols), int(map_data.rows)])
+	print("[uitest] WELCOME/map %dx%d odd-r/%d sites/4 rolls 通过" % [
+		int(map_data.cols), int(map_data.rows), (map_data.sites as Array).size()])
 
 	if not await _wait_until(func() -> bool: return _can_act(), 15.0):
 		push_error("[uitest] 10 秒内没有轮到 viewer 座位")
@@ -1656,7 +1728,7 @@ func _run_uitest() -> void:
 	var resources := int(_player(my_player).get("resources", 0))
 	for index in hand.size():
 		var id := int(hand[index])
-		if id >= 0 and HexRules.card_cost(id) <= resources:
+		if id >= 0 and HexRules.card_cost(map_data, id) <= resources:
 			slot = index
 			break
 	if slot < 0:
@@ -1698,7 +1770,32 @@ func _run_uitest() -> void:
 	if own_id >= 0:
 		_select_unit(own_id)
 		var unit := _selected_unit()
-		if not (unit.moves as Array).is_empty():
+		if not (unit.targets as Array).is_empty():
+			# 增量覆盖：真实服务端接受攻击后，同一兵团仍可继续行军。
+			var target: Vector2i = unit.targets[0]
+			var revision_before := int(snapshot.revision)
+			await _uitest_click_map(target)
+			if not await _wait_until(func() -> bool:
+				var last := _last_sent_command()
+				return not last.is_empty() and int(last.cmd) == HexWire.C2S_ATTACK, 2.0):
+				push_error("[uitest] 点击红色目标没有产生 C2S_Attack")
+				get_tree().quit(1)
+				return
+			print("[uitest] 真实点击攻击载荷通过")
+			if await _wait_until(func() -> bool:
+				return int(snapshot.revision) > revision_before and not pending_command, 8.0):
+				var after := _selected_unit()
+				if not after.is_empty() and not (after.moves as Array).is_empty():
+					var move: Vector3i = after.moves[0]
+					await _uitest_click_map(Vector2i(move.x, move.y))
+					if not await _wait_until(func() -> bool:
+						var last := _last_sent_command()
+						return not last.is_empty() and int(last.cmd) == HexWire.C2S_MOVE, 2.0):
+						push_error("[uitest] 攻击后点击绿色移动格没有产生 C2S_Move")
+						get_tree().quit(1)
+						return
+					print("[uitest] 真实服务端攻击后继续移动通过")
+		elif not (unit.moves as Array).is_empty():
 			var move: Vector3i = unit.moves[0]
 			await _uitest_click_map(Vector2i(move.x, move.y))
 			if not await _wait_until(func() -> bool:
@@ -1713,16 +1810,8 @@ func _run_uitest() -> void:
 				get_tree().quit(1)
 				return
 			print("[uitest] 真实点击移动载荷通过")
-		elif not (unit.targets as Array).is_empty():
-			var target: Vector2i = unit.targets[0]
-			await _uitest_click_map(target)
-			if not await _wait_until(func() -> bool:
-				var last := _last_sent_command()
-				return not last.is_empty() and int(last.cmd) == HexWire.C2S_ATTACK, 2.0):
-				push_error("[uitest] 点击红色目标没有产生 C2S_Attack")
-				get_tree().quit(1)
-				return
-			print("[uitest] 真实点击攻击载荷通过")
+		if pending_command:
+			await _wait_until(func() -> bool: return not pending_command, 8.0)
 	if _can_act():
 		_on_end_turn_pressed()
 		await get_tree().process_frame

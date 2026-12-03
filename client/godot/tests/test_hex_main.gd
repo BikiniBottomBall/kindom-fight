@@ -20,6 +20,8 @@ func _initialize() -> void:
 func _run() -> void:
 	await _check_lobby_and_color()
 	await _check_flow_clicks_and_hud()
+	await _check_server_rules()
+	await _check_legacy_fallback()
 	await _check_version_banners()
 	print("\n%d 通过 / %d 失败" % [_passed, _failed])
 	quit(1 if _failed > 0 else 0)
@@ -80,8 +82,8 @@ func _check_flow_clicks_and_hud() -> void:
 
 	_ok(main.match_active, "夹具进入对局")
 	_ok(main.welcome_ok and main.map_ready, "WELCOME/Map 状态就绪")
-	_eq(main.board.map_data.cols, 25, "棋盘拿到 25 列")
-	_eq(main.board.map_data.rows, 19, "棋盘拿到 19 行")
+	_eq(main.board.map_data.cols, 33, "棋盘拿到 33 列")
+	_eq(main.board.map_data.rows, 25, "棋盘拿到 25 行")
 	_eq(main.hand_buttons.size(), 3, "固定三张手牌")
 	var info: Dictionary = main.hand_buttons[0].card
 	_eq(int(info.resource_cost), 1, "长矛卡显示 1 资源部署费")
@@ -100,15 +102,15 @@ func _check_flow_clicks_and_hud() -> void:
 
 	# 空地坐标：投影 → 点击 → 同一 odd-r。默认全图必须包含四角核心/家园格。
 	var all_centers := true
-	for r in 19:
-		for q in 25:
+	for r in 25:
+		for q in 33:
 			var cell := Vector2i(q, r)
 			var screen: Vector2 = main.board.world_to_screen(main.board.hex_center(cell))
 			if not main.board.VIEW_RECT.has_point(screen):
 				all_centers = false
 			elif main.board.hex_at_screen(screen) != cell:
 				all_centers = false
-	_ok(all_centers, "默认全图 475 个中心都在可视区且射线点回 odd-r")
+	_ok(all_centers, "默认全图 825 个中心都在可视区且射线点回 odd-r")
 	for base in Fixture.BASES:
 		var cell := Vector2i(int(base.q), int(base.r))
 		var screen: Vector2 = main.board.world_to_screen(main.board.hex_center(cell))
@@ -122,9 +124,13 @@ func _check_flow_clicks_and_hud() -> void:
 
 	# 独立 AP：两支己方兵团各自显示自己的 ap/max。
 	main._select_unit(1)
-	_ok(str(main.unit_stats.text).contains("独立行动点 3/3"), "兵团 1 独立 AP 3/3")
+	_ok(str(main.unit_stats.text).contains("行动点 3/3"), "兵团 1 AP 3/3")
+	_ok(str(main.unit_stats.text).contains("攻击 -1 AP"), "兵团面板显示攻击 AP 成本")
+	var move_costs: Dictionary = main.board._overlays.get("move_costs", {})
+	_eq(int(move_costs.get("5:3", 0)), 1, "绿格携带 moves 的移动成本 1")
+	_eq(int(move_costs.get("4:4", 0)), 1, "第二绿格成本 1")
 	main._select_unit(3)
-	_ok(str(main.unit_stats.text).contains("独立行动点 1/3"), "兵团 3 独立 AP 1/3")
+	_ok(str(main.unit_stats.text).contains("行动点 1/3"), "兵团 3 AP 1/3")
 	main._cancel_selection()
 
 	# 中立守军 owner=-1：不能选为己方对象，hover 显示大点收入/守军与中性色。
@@ -137,6 +143,24 @@ func _check_flow_clicks_and_hud() -> void:
 	_ok(str(main.hover_info.text).contains("收入 +2"), "hover 标出大点收入 +2")
 	_ok(str(main.hover_info.text).contains("守军 1"), "hover 标出剩余守军 1")
 	_ok(str(main.hover_info.text).contains("中立守军"), "hover 标出中立守军")
+	# 八地形权威成本：非 0 不等于不可通行；桥/浅滩必须读取得出可过。
+	var terrain_expect := [
+		[Vector2i(8, 18), "林地", "移动成本 2"],
+		[Vector2i(9, 18), "高地", "移动成本 1"],
+		[Vector2i(12, 18), "桥", "移动成本 1"],
+		[Vector2i(13, 18), "浅滩", "移动成本 2"],
+	]
+	for item in terrain_expect:
+		var cell: Vector2i = item[0]
+		main.board.hover_hex = cell
+		main._refresh_hover()
+		_ok(str(main.hover_info.text).contains(item[1]), "hover 地形名 %s" % item[1])
+		_ok(str(main.hover_info.text).contains(item[2]), "hover 权威成本 %s" % item[2])
+		_ok(not str(main.hover_info.text).contains("不可通行"),
+			"可通行地形不误判：%s" % item[1])
+	main.board.hover_hex = Vector2i(7, 18)
+	main._refresh_hover()
+	_ok(str(main.hover_info.text).contains("岩石 · 不可通行"), "岩石 hover 不可通行")
 	main.board.hover_hex = Vector2i(-1, -1)
 	main._refresh_hover()
 
@@ -231,6 +255,47 @@ func _check_flow_clicks_and_hud() -> void:
 		_eq(attack.payload, HexWire.attack(1, target.x, target.y),
 			"Attack 载荷=兵团 id + 目标 odd-r 坐标")
 
+	# 连续攻击：上一条攻击未回快照前再点目标，不得重复发送。
+	main._on_hex_clicked(target.x, target.y)
+	_eq(main.sent_actions.size(), 1, "pending 中连续点攻击不重复发送")
+
+	# 服务端接受攻击后同团继续行军：选中保持，新快照的绿格仍可点。
+	main._on_action_reply(Fixture.action_reply(HexWire.C2S_ATTACK, 0, ""))
+	var after_attack := Fixture.base_snapshot()
+	after_attack.revision = 6
+	after_attack.units[0].ap = 2
+	after_attack.units[0].can_attack = false
+	after_attack.units[0].targets = []
+	after_attack.units[0].moves = [[5, 3, 1]]
+	main._on_snapshot(JSON.stringify(after_attack).to_utf8_buffer())
+	await process_frame
+	_eq(main.selected_unit_id, 1, "攻击被接受后仍选中同一兵团")
+	_ok(str(main.hint_label.text).contains("可继续移动"), "攻击后提示剩余 AP 可继续移动")
+	var continued_costs: Dictionary = main.board._overlays.get("move_costs", {})
+	_eq(int(continued_costs.get("5:3", 0)), 1, "攻击后新绿格仍带成本")
+	main.sent_actions.clear()
+	await _click_cell(main, Vector2i(5, 3))
+	await process_frame
+	_eq(int(_last(main).get("cmd", -1)), HexWire.C2S_MOVE,
+		"攻击后再移动发送 Move")
+
+	# 0 AP：即使服务端字段仍列出 moves/targets，也不发送非法动作。
+	var exhausted := Fixture.base_snapshot()
+	exhausted.revision = 7
+	exhausted.units[0].ap = 0
+	exhausted.units[0].can_attack = true
+	exhausted.units[0].targets = [[6, 3]]
+	exhausted.units[0].moves = [[5, 3, 1]]
+	main._on_snapshot(JSON.stringify(exhausted).to_utf8_buffer())
+	await process_frame
+	main._select_unit(1)
+	main.sent_actions.clear()
+	await _click_cell(main, Vector2i(6, 3))
+	_eq(main.sent_actions.size(), 0, "0 AP 点红格不发送攻击")
+	_ok(str(main.toast_label.text).contains("攻击需要 1 AP"), "0 AP 攻击给出明确提示")
+	await _click_cell(main, Vector2i(5, 3))
+	_eq(main.sent_actions.size(), 0, "0 AP 点绿格不发送移动")
+
 	# 真实点击绿色建造格 → C2S_BuildArrow(col,row)。
 	main._on_snapshot(Fixture.snapshot_bytes({"revision": 6}))
 	await process_frame
@@ -287,6 +352,27 @@ func _check_flow_clicks_and_hud() -> void:
 	_ok(str(main.cap_label.text).contains("箭塔上限 2"), "领地 2 时显示箭塔上限 2")
 	_ok(str(main.cap_label.text).contains("施工 1"), "显示施工中的箭塔")
 
+	# 领地降回 2：服务端 evolution_unlocked=false 时，未进化的分支必须禁用，
+	# 已有形态仍显示，并说明当前缺的领地/资源。
+	var dropped := Fixture.base_snapshot()
+	dropped.players[0].resources = 7
+	dropped.players[0].earned = 7
+	dropped.players[0].territory = 2
+	dropped.players[0].evolution_unlocked = false
+	dropped.players[0].spear_form = 1
+	dropped.players[0].archer_form = 0
+	main._on_snapshot(JSON.stringify(dropped).to_utf8_buffer())
+	await process_frame
+	_ok(str(main.hand_buttons[0].card.name) == "守卫枪阵", "领地降回仍显示已有长矛形态")
+	_ok(str(main.hand_buttons[1].card.name).contains("弓"), "领地降回仍显示弓手基础形态")
+	_ok(main.branch_buttons[2].disabled, "领地降回 2 时未进化分支禁用")
+	_ok(str(main.branch_reasons[2].text).contains("领地2/3"),
+		"禁用原因用紧凑格式写出当前缺的领地")
+	_ok(str(main.evolution_label.text).contains("领地 2/3"),
+		"进化资格行显示当前领地 2/3")
+	_ok(str(main.evolution_label.text).contains("累计获得 7/7"),
+		"进化资格行显示累计获得 7/7")
+
 	# End Turn 与失败回执：失败不改变快照/选项。
 	main._on_snapshot(Fixture.snapshot_bytes({"revision": 8}))
 	await process_frame
@@ -314,6 +400,65 @@ func _check_flow_clicks_and_hud() -> void:
 	_ok(not main.result_panel.visible, "Rematch 后关闭结算")
 	_ok(main.snapshot.is_empty(), "Rematch 后等待新快照")
 
+	main.free()
+	await process_frame
+
+
+func _check_server_rules() -> void:
+	var custom: Dictionary = (Fixture.RULES as Dictionary).duplicate(true)
+	custom.card_costs = {"40": 3, "41": 4}
+	custom.arrow_cost = 5
+	custom.capture_checks = 3
+	custom.passive_territory = 4
+	custom.passive_earned = 5
+	custom.evolution_territory = 4
+	custom.evolution_earned = 9
+	custom.evolution_cost = 9
+	custom.terrain_costs = [1, 0, 3, 1, 0, 0, 1, 3]
+	var main = await _new_main(true)
+	main._on_welcome(Fixture.welcome_bytes())
+	main._on_map(Fixture.map_bytes({"rules": custom}))
+	var snap := Fixture.base_snapshot()
+	snap.players[0].resources = 2
+	snap.players[0].territory = 2
+	snap.players[0].earned = 5
+	snap.players[0].evolution_unlocked = false
+	main._on_snapshot(JSON.stringify(snap).to_utf8_buffer())
+	await process_frame
+	_eq(int(main.hand_buttons[0].card.resource_cost), 3, "HUD 卡费来自 rules 40=3")
+	_eq(int(main.hand_buttons[1].card.resource_cost), 4, "HUD 卡费来自 rules 41=4")
+	_ok(str(main.build_button.text).contains("5 资源"), "建造按钮显示 rules 箭塔 5")
+	_ok(main.build_button.disabled, "资源 2 < 箭塔 5 时禁用建造")
+	_ok(str(main.evolution_label.text).contains("领地 2/4"),
+		"进化资格行使用 rules 领地 4")
+	_ok(str(main.evolution_label.text).contains("累计获得 5/9"),
+		"进化资格行使用 rules 累计 9")
+	_ok(str(main.passive_label.text).contains("领地 2/4"),
+		"被动行使用 rules 领地 4")
+	_ok(str(main._site_caption({"capturer": 0, "progress": 2, "owner": -1,
+		"contested": false})).contains("2/3"), "占领进度分母来自 rules 3")
+	_ok(str(main.hover_info.text) == "", "无 hover 时信息为空")
+	main.board.hover_hex = Vector2i(8, 18)
+	main._refresh_hover()
+	_ok(str(main.hover_info.text).contains("移动成本 3"),
+		"地形成本来自 rules（林地 3）")
+	main.free()
+	await process_frame
+
+
+func _check_legacy_fallback() -> void:
+	var main = await _new_main(true)
+	main._on_welcome(Fixture.welcome_bytes())
+	main._on_map(Fixture.legacy_map_bytes())
+	main._on_snapshot(Fixture.snapshot_bytes())
+	await process_frame
+	_ok(not bool(main.map_data.has_rules), "旧地图保持 has_rules=false")
+	_ok(str(main.evolution_label.text).contains("领地 1/2"),
+		"旧服务器回退进化门槛领地 2，不显示 3")
+	_ok(str(main.build_button.text).contains("2 资源"), "旧地图箭塔回退 2")
+	main._select_unit(1)
+	_ok(not str(main.unit_stats.text).contains("可继续行军"),
+		"旧服务器不提示攻击后可继续行军")
 	main.free()
 	await process_frame
 

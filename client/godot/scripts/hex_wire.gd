@@ -5,6 +5,7 @@
 extends RefCounted
 
 const Protocol = preload("res://scripts/kf_protocol.gd")
+const HexRules = preload("res://scripts/hex_rules.gd")
 
 const C2S_HELLO := 100
 const S2C_WELCOME := 101
@@ -83,8 +84,35 @@ static func parse_map(payload: PackedByteArray) -> Dictionary:
 		return {"ok": false, "error": "Map terrain %d 格，应为 %d" % [
 			terrain.size(), cols * rows]}
 	for value in terrain:
-		if int(value) != 0 and int(value) != 1:
-			return {"ok": false, "error": "Map terrain 只能含 0/1，收到 %s" % str(value)}
+		var terrain_id := int(value)
+		if terrain_id < 0 or terrain_id > 7:
+			return {"ok": false, "error": "Map terrain 只能是 0..7，收到 %s" % str(value)}
+	var terrain_rotation := []
+	var raw_rotation = data.get("terrain_rotation", [])
+	if raw_rotation != null and not (raw_rotation is Array):
+		return {"ok": false, "error": "Map terrain_rotation 必须是数组"}
+	if raw_rotation is Array and not (raw_rotation as Array).is_empty() \
+			and (raw_rotation as Array).size() != cols * rows:
+		return {"ok": false, "error": "Map terrain_rotation %d 格，应为 %d" % [
+			(raw_rotation as Array).size(), cols * rows]}
+	for index in cols * rows:
+		if raw_rotation is Array and index < (raw_rotation as Array).size():
+			var rotation := int(raw_rotation[index])
+			if rotation < 0 or rotation > 5:
+				return {"ok": false, "error": "Map terrain_rotation[%d] 只能是 0..5，收到 %s" % [
+					index, str(raw_rotation[index])]}
+			terrain_rotation.append(rotation)
+		else:
+			terrain_rotation.append(0)
+	var rules := _parse_rules(data.get("rules", null))
+	if not bool(rules.ok):
+		return {"ok": false, "error": "Map rules " + str(rules.error)}
+	if not bool(rules.has_rules):
+		for value in terrain:
+			if int(value) > 1:
+				# 新 0..7 地形但缺少 rules：按新协议默认值解释，仍标记旧兼容来源。
+				rules.data = (HexRules.DEFAULT_RULES as Dictionary).duplicate(true)
+				break
 	var alliances: Array = data.get("alliances", [])
 	if alliances.size() != 4:
 		return {"ok": false, "error": "Map alliances 应为 4 个颜色，实际 %d" % alliances.size()}
@@ -140,6 +168,9 @@ static func parse_map(payload: PackedByteArray) -> Dictionary:
 		"rows": rows,
 		"layout": "odd-r",
 		"terrain": terrain,
+		"terrain_rotation": terrain_rotation,
+		"rules": rules.data,
+		"has_rules": bool(rules.has_rules),
 		"bases": normalized_bases,
 		"sites": normalized_sites,
 		"alliances": alliances,
@@ -379,6 +410,67 @@ static func _parse_json(payload: PackedByteArray) -> Dictionary:
 	if typeof(parser.data) != TYPE_DICTIONARY:
 		return {"ok": false, "error": "JSON 顶层不是对象"}
 	return {"ok": true, "error": "", "data": parser.data}
+
+
+static func _is_number(value: Variant) -> bool:
+	return typeof(value) == TYPE_INT or typeof(value) == TYPE_FLOAT
+
+
+## Map.rules 是可选对象。缺省表示旧地图；存在时固定键按服务端口径校验，
+## 缺失的键用 DEFAULT_RULES 补齐，不影响旧 0/1 地图。
+static func _parse_rules(raw: Variant) -> Dictionary:
+	if raw == null:
+		return {"ok": true, "error": "",
+			"data": (HexRules.LEGACY_RULES as Dictionary).duplicate(true),
+			"has_rules": false}
+	var data: Dictionary = (HexRules.DEFAULT_RULES as Dictionary).duplicate(true)
+	if typeof(raw) != TYPE_DICTIONARY:
+		return {"ok": false, "error": "必须是对象", "data": data, "has_rules": false}
+	var source: Dictionary = raw
+	for key in ["attack_cost", "capture_checks", "passive_territory", "passive_earned",
+			"evolution_territory", "evolution_earned", "evolution_cost", "arrow_cost"]:
+		if not source.has(key):
+			continue
+		if not _is_number(source[key]):
+			return {"ok": false, "error": "%s 必须是数字" % key, "data": data,
+				"has_rules": false}
+		var value := int(source[key])
+		var minimum := 1 if key == "attack_cost" or key == "capture_checks" else 0
+		if value < minimum:
+			return {"ok": false, "error": "%s 不能小于 %d" % [key, minimum], "data": data,
+				"has_rules": false}
+		data[key] = value
+	if source.has("card_costs"):
+		if typeof(source.card_costs) != TYPE_DICTIONARY:
+			return {"ok": false, "error": "card_costs 必须是对象", "data": data,
+				"has_rules": false}
+		var merged: Dictionary = (data.card_costs as Dictionary).duplicate(true)
+		for card_id in source.card_costs:
+			var value = source.card_costs[card_id]
+			if not _is_number(value):
+				return {"ok": false, "error": "card_costs[%s] 必须是数字" % str(card_id),
+					"data": data, "has_rules": false}
+			if int(value) < 0:
+				return {"ok": false, "error": "card_costs[%s] 不能为负" % str(card_id),
+					"data": data, "has_rules": false}
+			merged[str(card_id)] = int(value)
+		data["card_costs"] = merged
+	if source.has("terrain_costs"):
+		if typeof(source.terrain_costs) != TYPE_ARRAY:
+			return {"ok": false, "error": "terrain_costs 必须是数组", "data": data,
+				"has_rules": false}
+		var costs: Array = source.terrain_costs
+		if costs.size() != 8:
+			return {"ok": false, "error": "terrain_costs 应有 8 项，收到 %d" % costs.size(),
+				"data": data, "has_rules": false}
+		var normalized := []
+		for value in costs:
+			if not _is_number(value) or int(value) < 0:
+				return {"ok": false, "error": "terrain_costs 只能是非负整数", "data": data,
+					"has_rules": false}
+			normalized.append(int(value))
+		data["terrain_costs"] = normalized
+	return {"ok": true, "error": "", "data": data, "has_rules": true}
 
 
 static func _cells(values: Array) -> Array:
