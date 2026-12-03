@@ -116,8 +116,19 @@ func _draw() -> void:
 		draw_string(font, Vector2(size.x - 36, size.y - 7), "槽%d" % slot_key,
 			HORIZONTAL_ALIGNMENT_LEFT, -1, 11, Color(0.68, 0.78, 0.9, 0.9))
 
-	# 地区战行动点费用：右上角一颗清晰的 AP 徽章。
+	# Hex 部署卡显示钱包资源费用；旧夹具路径仍保留 AP 徽章。
+	var resource_cost := int(card.get("resource_cost", 0))
 	var ap := int(card.get("ap", 0))
+	if resource_cost > 0:
+		var badge := StyleBoxFlat.new()
+		badge.bg_color = Color(0.08, 0.13, 0.2, 0.96)
+		badge.border_color = tone
+		badge.set_border_width_all(1)
+		badge.set_corner_radius_all(8)
+		draw_style_box(badge, Rect2(size.x - 54, 8, 46, 24))
+		draw_string(font, Vector2(size.x - 50, 25), "%d 资源" % resource_cost,
+			HORIZONTAL_ALIGNMENT_LEFT, -1, 11, Color("#c9f0ff"))
+		return
 	if ap > 0:
 		var badge := StyleBoxFlat.new()
 		badge.bg_color = Color(0.08, 0.13, 0.2, 0.96)

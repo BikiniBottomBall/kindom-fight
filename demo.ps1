@@ -22,8 +22,6 @@ param(
     [string]$AiLevel = "normal",
     [string]$Godot = "D:\steam\steamapps\common\Godot Engine\godot.windows.opt.tools.64.exe",
     [switch]$Fast,
-    [ValidateRange(30, 3600)]
-    [int]$RegionSeconds = 360,
     [switch]$Wsl
 )
 
@@ -59,7 +57,7 @@ if (Test-ServerPort) {
 }
 
 # ---- 1) server: build from the current sources, then start it -------------
-$serverArgs = @("--port", "$Port", "--ai-level", $AiLevel, "--region-seconds", "$RegionSeconds")
+$serverArgs = @("--port", "$Port", "--ai-level", $AiLevel)
 if ($Fast) { $serverArgs += "--fast" }
 
 if ($Wsl) {
@@ -100,7 +98,9 @@ if ($Wsl) {
 
 # ---- 2) wait for the port to accept connections ---------------------------
 $ready = $false
-for ($i = 0; $i -lt 100; $i++) {
+# WSL can compile the server before opening its socket.
+$startupPolls = if ($Wsl) { 1800 } else { 100 }
+for ($i = 0; $i -lt $startupPolls; $i++) {
     if ($server.HasExited) { break }
     if ((Test-ServerPort) -and -not $server.HasExited) {
         $ready = $true

@@ -18,6 +18,6 @@ if errorlevel 1 (
 exit /b 0
 
 :retired
-echo [run-demo] This mode was retired. Use run-demo.cmd to start Region Battle.
+echo [run-demo] This mode was retired. Use run-demo.cmd to start Hex Region Battle.
 pause
 exit /b 1

@@ -44,6 +44,10 @@ add_library(kingdom_fight_core STATIC
     src/rts/sim.cpp
     src/rts/ai.cpp
     src/rts/wire.cpp
+    src/rts/play_result.cpp
+    src/rts/hex_match.cpp
+    src/rts/hex_ai.cpp
+    src/rts/hex_wire.cpp
 )
 target_include_directories(kingdom_fight_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(kingdom_fight_core PRIVATE kingdom_fight_warnings)
@@ -85,6 +89,8 @@ add_executable(kingdom_fight_tests
     tests/test_rts_sim.cpp
     tests/test_rts_wire.cpp
     tests/test_terrain.cpp
+    tests/test_hex_match.cpp
+    tests/test_hex_wire.cpp
 )
 target_include_directories(kingdom_fight_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 target_link_libraries(kingdom_fight_tests PRIVATE kingdom_fight_core kingdom_fight_warnings)

@@ -200,26 +200,6 @@ void place_nodes(std::uint32_t seed, Terrain& terrain, std::vector<ResourceNode>
 
 }  // namespace
 
-const char* to_string(PlayResult result) {
-    switch (result) {
-        case PlayResult::Ok:                return "ok";
-        case PlayResult::NotPlaying:        return "not_playing";
-        case PlayResult::BadSlot:           return "bad_slot";
-        case PlayResult::NotEnoughResources: return "not_enough_resources";
-        case PlayResult::BadPlacement:      return "bad_placement";
-        case PlayResult::TooManyUnits:      return "too_many_units";
-        case PlayResult::TooManyBuildings:  return "too_many_buildings";
-        case PlayResult::UnknownCard:       return "unknown_card";
-        case PlayResult::Locked:            return "locked";
-        case PlayResult::Cooldown:          return "cooldown";
-        case PlayResult::SquadDeployed:    return "squad_deployed";
-        case PlayResult::SquadUnavailable: return "squad_unavailable";
-        case PlayResult::NoVision:         return "no_vision";
-        case PlayResult::TruceUnavailable: return "truce_unavailable";
-    }
-    return "unknown";
-}
-
 bool Sim::start(const std::array<std::vector<int>, kPlayers>& decks, const MatchConfig& config,
                 const std::array<Alliance, kPlayers>& factions) {
     if (config.region_battle && !config.prototype) return false;

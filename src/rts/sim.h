@@ -11,30 +11,12 @@
 #include <cstdint>
 #include <vector>
 
+#include "rts/play_result.h"
 #include "rts/region.h"
 #include "rts/terrain.h"
 #include "rts/types.h"
 
 namespace kingdom_fight::rts {
-
-enum class PlayResult : std::uint8_t {
-    Ok = 0,
-    NotPlaying,
-    BadSlot,
-    NotEnoughResources,  // 四项资源有一项不够
-    BadPlacement,
-    TooManyUnits,
-    TooManyBuildings,
-    UnknownCard,
-    Locked,    // 总部支援还没解锁
-    Cooldown,  // 总部支援冷却中
-    SquadDeployed,
-    SquadUnavailable,
-    NoVision,
-    TruceUnavailable,
-};
-
-[[nodiscard]] const char* to_string(PlayResult result);
 
 struct Barricade {
     Point center;

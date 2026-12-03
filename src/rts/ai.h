@@ -7,12 +7,12 @@
 #include <cstdint>
 #include <cstddef>
 
+#include "rts/ai_level.h"
 #include "rts/sim.h"
 
 namespace kingdom_fight::rts {
 
 // AI 难度：影响决策频率、开局激进度、法术使用
-enum class AiLevel : std::uint8_t { Easy = 0, Normal, Hard };
 
 class AiBrain {
 public:

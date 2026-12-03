@@ -56,6 +56,11 @@ enum class Msg : std::uint16_t {
     S2C_PrototypeBuildAck = 138,
     C2S_PrototypeTruce = 139,  // u8 玩家
     S2C_PrototypeTruceAck = 140,
+    // ---- 六角格回合制（mode 3）--------------------------------------------
+    C2S_EndTurn = 141,        // 空 payload
+    C2S_Move = 142,           // u16 squad_id, i16 col, i16 row
+    C2S_Attack = 143,         // u16 squad_id, i16 col, i16 row
+    S2C_ActionAck = 144,      // UTF-8 JSON {command,result,message}
 };
 
 // ---- 基础读写 ------------------------------------------------------------

@@ -38,11 +38,11 @@ jobs:
           fi
 
       # 真正把服务端跑起来，用 python 客户端连上去把协议走一遍：
-      # 帧头 / 卡池 / 地图 / 快照逐字段 / 领地掩码 / 兵种表 / 出牌回执。
+      # 帧头、六角地图、开局骰子、行动点、占领、造塔和进化。
       # 这一步是"服务端还能不能开局"的唯一自动化证据（以前只有本地手点 Godot）。
-      - name: RTS server end-to-end (real TCP, no Godot)
+      - name: Hex battle end-to-end (real TCP, no Godot)
         run: |
-          ./build/kingdom_fight_server --port 9777 > /tmp/kf_server.log 2>&1 &
+          ./build/kingdom_fight_server --port 9777 --no-ai > /tmp/kf_server.log 2>&1 &
           echo $! > /tmp/kf_server.pid
           python3 - <<'PY'
           import socket, sys, time
@@ -54,7 +54,7 @@ jobs:
                   time.sleep(0.05)
           sys.exit("服务端 10 秒内没起来")
           PY
-          python3 tools/smoke_rts.py --port 9777 --seconds 20
+          python3 tools/smoke_rts.py --port 9777 --seconds 30 --economy
           kill "$(cat /tmp/kf_server.pid)" || true
           echo '--- 服务端日志 ---'
           tail -n 20 /tmp/kf_server.log

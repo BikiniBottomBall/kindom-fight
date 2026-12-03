@@ -1,13 +1,12 @@
-// RTS demo 的权威服务端：1 个真人 + 3 个 AI 的 4 人混战。
+// 六角格回合制 demo 的权威服务端：1 个真人 + 3 个 AI。
 //
-// 结构就是「一个 reactor + 一个 20Hz 定时器」：
-//   · poller 等 IO 事件（最长等到下一个 tick）
-//   · 有输入就解码、交给 Sim 校验
-//   · 到点就让 3 个 AI 决策 + sim.advance()，然后把快照推给客户端
-//
-// 权威性：客户端只能发「我要出第几张牌、放在哪」，合法性、伤害、胜负全在这里算。
+// 与旧实时模式的区别：没有 tick 定时器。服务端只在客户端指令或 AI 回合推进时
+// 改变状态，因此玩法不依赖墙钟；AI 以紧凑批次连续行动（每个成功动作都推快照）。
 //
 //   kingdom_fight_server [--port 9700] [--timeout 秒] [--no-ai]
+//                        [--ai-level easy|normal|hard] [--seed N]
+//                        [--rounds 16] [--overtime-rounds 8] [--fast]
+//                        [--region] [--region-seconds N]   (旧参数兼容、忽略)
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -17,6 +16,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -26,104 +26,150 @@
 #include "net/channel.h"
 #include "net/poller.h"
 #include "net/socket.h"
-#include "rts/ai.h"
-#include "rts/sim.h"
-#include "rts/types.h"
+#include "rts/ai_level.h"
+#include "rts/hex_ai.h"
+#include "rts/hex_match.h"
+#include "rts/hex_wire.h"
+#include "rts/play_result.h"
 #include "rts/wire.h"
 
 namespace {
 
 using namespace kingdom_fight;
 using namespace kingdom_fight::rts;
-
 using Clock = std::chrono::steady_clock;
+using RtsMsg = kingdom_fight::rts::wire::Msg;
 
-constexpr auto kTickInterval = std::chrono::milliseconds(1000 / kTickHz);
-// 版本戳：客户端用它确认"服务端是不是带地区扩展的新构建"。
-const std::string kBuildStamp =
-    std::string(kRegionProtocolId) + " " __DATE__ " " __TIME__;
+const std::string kBuildStamp = std::string(hex::wire::kProtocolId) + " " __DATE__ " " __TIME__;
 
-[[nodiscard]] Cmd to_cmd(wire::Msg msg) { return static_cast<Cmd>(msg); }
+[[nodiscard]] Cmd to_cmd(RtsMsg msg) { return static_cast<Cmd>(msg); }
 
 struct Client {
     explicit Client(Socket socket) : channel(std::move(socket)) {}
-
     Channel channel;
     std::uint32_t next_seq = 1;
     bool in_match = false;
-    int territory_version = -1;   // 上次发给这个客户端的领地掩码版本
 };
 
 struct Session {
-    Sim sim;
-    AiLevel ai_level = AiLevel::Normal;
-    std::array<AiBrain, kPlayers> brains{};
-    Alliance player_alliance = Alliance::Vanguard;
+    hex::HexMatch match;
+    std::array<hex::HexAi, hex::kHexPlayers> brains{};
+    int color0 = 0;
     bool in_match = false;
-    bool paused = false;
-    bool over_sent = false;
+    std::uint32_t seed_base = 0x9E3779B9u;
+    std::uint32_t match_index = 0;
 };
 
-// 快速模式只是验收用的时长旋钮；默认仍是 6 分钟正常阶段 + 最多 6 分钟加时。
+bool use_ai = true;
+AiLevel ai_level = AiLevel::Normal;
+int normal_rounds = hex::kHexNormalRounds;
+int overtime_rounds = hex::kHexOvertimeRounds;
 bool fast_mode = false;
-int region_seconds = kRegionNormalSeconds;
+bool rounds_explicit = false;
+bool seed_explicit = false;
+std::uint32_t seed_base = 0;
 
 void print_usage() {
     std::printf(
-        "用法：kingdom_fight_server [--port N] [--timeout 秒] [--no-ai] [--fast]\n"
-        "                            [--region] [--region-seconds 30..3600]\n"
-        "                            [--ai-level easy|normal|hard]\n"
-        "地区争夺是唯一可玩模式；默认即启动。--region 保留为兼容别名。\n");
+        "Usage: kingdom_fight_server [--port N] [--timeout SEC] [--no-ai]\n"
+        "                            [--ai-level easy|normal|hard] [--seed N]\n"
+        "                            [--rounds N] [--overtime-rounds N] [--fast]\n"
+        "  default: 16 normal rounds + 8 overtime rounds, 25x19 odd-r hex map,\n"
+        "  WELCOME mode byte 3 (build hex-1).\n"
+        "  --no-ai auto-passes non-human turns (for TCP smoke tests).\n"
+        "  --fast sets 4 normal + 2 overtime rounds (only when --rounds is absent).\n");
 }
 
-void send(wire::Msg msg, const std::string& payload, Client& client) {
+void send(RtsMsg msg, const std::string& payload, Client& client) {
     client.channel.queue_frame(to_cmd(msg), client.next_seq++, payload);
 }
 
-void start_match(Session& session, Client& client, bool use_ai, Clock::time_point& next_tick) {
-    (void)use_ai;
-    static std::uint32_t match_counter = 0x1234567u;
-    match_counter = match_counter * 1664525u + 1013904223u;
+void send_error(Client& client, const std::string& message) {
+    send(RtsMsg::S2C_Error, kingdom_fight::rts::wire::encode_error(message), client);
+}
 
-    MatchConfig config;
-    config.prototype = true;        // 共用现有兵团/运输/快照壳
-    config.region_battle = true;    // 唯一可玩模式
-    config.match_seconds = fast_mode ? 180 : region_seconds;
-    config.terrain_variant = static_cast<int>(match_counter % kTerrainVariants);
-    config.spawn_seed = match_counter * 2654435761u + 0x9E3779B9u;
+void send_snapshot(const Session& session, Client& client) {
+    send(RtsMsg::S2C_Snapshot, hex::wire::encode_snapshot_json(session.match, 0), client);
+}
 
-    // 玩家选一家联盟，三个 AI 分掉剩下的三家；四家数值完全一致，只有颜色不同。
-    std::array<Alliance, kPlayers> factions{};
-    factions[0] = session.player_alliance;
-    int next = 0;
-    for (int p = 1; p < kPlayers; ++p) {
-        while (next == static_cast<int>(session.player_alliance)) ++next;
-        factions[static_cast<std::size_t>(p)] = static_cast<Alliance>(next++);
-    }
+void send_map_and_snapshot(const Session& session, Client& client) {
+    send(RtsMsg::S2C_Map, hex::wire::encode_map_json(session.match), client);
+    send_snapshot(session, client);
+}
 
-    // 固定 6 张牌库由 Sim/Region 初始化，不接受 C2S_Deck。
-    const std::array<std::vector<int>, kPlayers> decks{};
-    if (!session.sim.start(decks, config, factions)) {
-        send(wire::Msg::S2C_Error, wire::encode_error("start failed"), client);
-        return;
+// AI 连续行动，直到交回真人（seat 0）或对局结束。--no-ai 时每个非真人回合直接结束。
+void pump_ai(Session& session, Client& client, bool use_ai_flag) {
+    int guard = 0;
+    while (session.in_match && !session.match.finished()) {
+        const int active = session.match.active();
+        if (active <= 0) break;  // -1 = 已结束；0 = 真人行动
+        if (++guard > 256) {
+            // 单次事件里只跑一批，交回主循环；下一轮继续，避免真人被提前淘汰后
+            // 剩余 AI 回合永久停住。--no-ai 的快速自动通过同样受益。
+            std::printf("[rts] AI batch paused at %d actions, resuming next turn\n", guard);
+            std::fflush(stdout);
+            return;
+        }
+        bool acted = false;
+        if (use_ai_flag) {
+            acted = session.brains[static_cast<std::size_t>(active)].step(session.match);
+        }
+        if (!acted) {
+            const PlayResult result = session.match.end_turn(active);
+            if (result != PlayResult::Ok) {
+                std::printf("[rts] AI end_turn failed: %s\n", to_string(result));
+                std::fflush(stdout);
+                break;
+            }
+        }
+        send_snapshot(session, client);
     }
-    for (int p = 1; p < kPlayers; ++p) {
-        session.brains[static_cast<std::size_t>(p)].reset(p, 0x5EEDu + static_cast<std::uint32_t>(p) * 977u);
-        session.brains[static_cast<std::size_t>(p)].set_level(session.ai_level);
+}
+
+void configure_brains(Session& session) {
+    for (int seat = 0; seat < hex::kHexPlayers; ++seat) {
+        session.brains[static_cast<std::size_t>(seat)].reset(seat, ai_level);
     }
+}
+
+bool start_match(Session& session, Client& client, int color0) {
+    hex::HexConfig config;
+    config.seed = session.seed_base + session.match_index * 0x9E3779B9u;
+    config.normal_rounds = normal_rounds;
+    config.overtime_rounds = overtime_rounds;
+    session.match_index += 1;
+    if (!session.match.start(config, color0)) {
+        send_error(client, "start failed");
+        return false;
+    }
+    session.color0 = color0;
     session.in_match = true;
-    session.paused = false;
-    session.over_sent = false;
-    next_tick = Clock::now() + kTickInterval;
+    client.in_match = true;
+    configure_brains(session);
 
-    send(wire::Msg::S2C_Map, wire::encode_map(session.sim), client);
-    send(wire::Msg::S2C_MatchStart, wire::encode_match_start(session.sim, 0), client);
-    send(wire::Msg::S2C_Snapshot, wire::encode_snapshot(session.sim, 0), client);
-    std::printf("[rts] 地区争夺：variant=%d seed=%u nodes=%d normal=%ds build=%s\n",
-                config.terrain_variant, config.spawn_seed,
-                static_cast<int>(session.sim.nodes().size()), config.match_seconds,
-                kBuildStamp.c_str());
+    send_map_and_snapshot(session, client);
+    std::printf(
+        "[rts] match start: color=%d seed=%u rounds=%d+%d order=[%d,%d,%d,%d]\n", color0,
+        config.seed, config.normal_rounds, config.overtime_rounds,
+        session.match.order()[0], session.match.order()[1], session.match.order()[2],
+        session.match.order()[3]);
     std::fflush(stdout);
+    pump_ai(session, client, use_ai);
+    return true;
+}
+
+[[nodiscard]] bool parse_uint32(const char* text, std::uint32_t& out) {
+    const char* begin = text;
+    const char* end = text + std::char_traits<char>::length(text);
+    const auto parsed = std::from_chars(begin, end, out);
+    return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+[[nodiscard]] bool parse_int(const char* text, int& out) {
+    const char* begin = text;
+    const char* end = text + std::char_traits<char>::length(text);
+    const auto parsed = std::from_chars(begin, end, out);
+    return parsed.ec == std::errc{} && parsed.ptr == end;
 }
 
 }  // namespace
@@ -131,8 +177,6 @@ void start_match(Session& session, Client& client, bool use_ai, Clock::time_poin
 int main(int argc, char** argv) {
     int port = 9700;
     int timeout_seconds = 0;
-    bool use_ai = true;
-    AiLevel ai_level = AiLevel::Normal;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -142,21 +186,7 @@ int main(int argc, char** argv) {
             timeout_seconds = std::atoi(argv[++i]);
         } else if (arg == "--no-ai") {
             use_ai = false;
-        } else if (arg == "--fast") {
-            fast_mode = true;
-        } else if (arg == "--region") {
-            // 兼容别名：地区争夺本来就是唯一可玩模式。
-        } else if (arg == "--region-seconds" && i + 1 < argc) {
-            const std::string duration = argv[++i];
-            const char* end = duration.data() + duration.size();
-            const auto parsed = std::from_chars(duration.data(), end, region_seconds);
-            if (parsed.ec != std::errc{} || parsed.ptr != end || region_seconds < 30 || region_seconds > 3600) {
-                std::fprintf(stderr, "[rts] 地区战时限必须为 30..3600 秒\n");
-                return 2;
-            }
         } else if (arg == "--ai-level" && i + 1 < argc) {
-            // 以前这个参数没实现，未知参数又被静默忽略 —— demo.ps1 -AiLevel hard 其实是空转，
-            // 一直在跑 Normal。现在真接上，并且写错值直接报错。
             const std::string level = argv[++i];
             if (level == "easy") {
                 ai_level = AiLevel::Easy;
@@ -165,64 +195,100 @@ int main(int argc, char** argv) {
             } else if (level == "hard") {
                 ai_level = AiLevel::Hard;
             } else {
-                std::printf("[rts] 未知 AI 难度：%s（easy / normal / hard）\n", level.c_str());
+                std::printf("[rts] unknown AI level: %s (easy / normal / hard)\n",
+                            level.c_str());
                 return 2;
             }
+        } else if (arg == "--seed" && i + 1 < argc) {
+            if (!parse_uint32(argv[++i], seed_base)) {
+                std::printf("[rts] bad --seed value\n");
+                return 2;
+            }
+            seed_explicit = true;
+        } else if (arg == "--rounds" && i + 1 < argc) {
+            if (!parse_int(argv[++i], normal_rounds) || normal_rounds < 1 ||
+                normal_rounds > 100) {
+                std::printf("[rts] --rounds must be 1..100\n");
+                return 2;
+            }
+            rounds_explicit = true;
+        } else if (arg == "--overtime-rounds" && i + 1 < argc) {
+            if (!parse_int(argv[++i], overtime_rounds) || overtime_rounds < 0 ||
+                overtime_rounds > 100) {
+                std::printf("[rts] --overtime-rounds must be 0..100\n");
+                return 2;
+            }
+        } else if (arg == "--fast") {
+            fast_mode = true;
+        } else if (arg == "--region") {
+            // 旧开关：六角格模式是默认且唯一入口。
+        } else if (arg == "--region-seconds" && i + 1 < argc) {
+            ++i;  // 旧参数：接受但忽略，避免旧 launcher 直接起不来。
+        } else if (arg == "--hex") {
+            // 兼容别名。
         } else if (arg == "--help") {
             print_usage();
             return 0;
         } else {
-            // 别静默吞掉拼错的参数：宁可起不来，也别让人以为参数生效了
-            std::printf("[rts] 未知参数：%s\n", arg.c_str());
+            std::printf("[rts] unknown argument: %s\n", arg.c_str());
             print_usage();
             return 2;
         }
     }
 
+    if (fast_mode && !rounds_explicit) {
+        normal_rounds = 4;
+        overtime_rounds = 2;
+    }
+    if (normal_rounds < 1 || overtime_rounds < 0) {
+        std::printf("[rts] invalid round configuration\n");
+        return 2;
+    }
+    if (!seed_explicit) {
+        seed_base = static_cast<std::uint32_t>(
+            Clock::now().time_since_epoch().count() & 0xFFFFFFFFu);
+    }
+    if (seed_base == 0) seed_base = 0x9E3779B9u;
+
     if (!net_init()) {
-        std::printf("[rts] net_init 失败：%s\n", net_last_error().c_str());
+        std::printf("[rts] net_init failed: %s\n", net_last_error().c_str());
         return 1;
     }
 
     Socket listener = Socket::listen_tcp("0.0.0.0", static_cast<std::uint16_t>(port), 32);
     if (!listener.valid()) {
-        std::printf("[rts] 监听失败：%s\n", net_last_error().c_str());
+        std::printf("[rts] listen failed: %s\n", net_last_error().c_str());
         return 1;
     }
 
     auto poller = Poller::create();
     if (!poller->add(listener.handle(), kPollRead)) {
-        std::printf("[rts] 注册监听 socket 失败\n");
+        std::printf("[rts] failed to register listener\n");
         return 1;
     }
 
-    std::printf("[rts] 监听 0.0.0.0:%d  poller=%s  players=%d  ai=%s\n", port, poller->name(),
-                kPlayers, use_ai ? "on" : "off");
+    std::printf("[rts] ========================================================\n");
+    std::printf("[rts]  HEX TURN SERVER  mode=3  build=%s\n", kBuildStamp.c_str());
+    std::printf("[rts]  map=25x19 odd-r  rounds=%d+%d  ai=%s\n", normal_rounds,
+                overtime_rounds, use_ai ? "on" : "off");
+    std::printf("[rts]  clients must see WELCOME mode byte 3; other modes = stale build\n");
+    std::printf("[rts]  AI turns run as compact batches; gameplay never depends on wall clock\n");
+    std::printf("[rts] ========================================================\n");
     std::fflush(stdout);
 
     std::unordered_map<SocketHandle, Client> clients;
     Session session;
-    // 谁占了这张桌子。只有"提交卡组"的连接才会占位；端口探活/多开客户端不会。
+    session.seed_base = seed_base;
     SocketHandle owner_handle = kInvalidSocket;
 
     const auto started_at = Clock::now();
-    auto next_tick = Clock::now();
-    session.ai_level = ai_level;
     bool running = true;
 
     while (running) {
-        int wait_ms = 100;
-        if (session.in_match && !session.paused) {
-            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                       next_tick - Clock::now())
-                                       .count();
-            wait_ms = static_cast<int>(std::clamp<long long>(remaining, 0, 50));
-        }
-
         std::vector<PollEvent> ready;
-        const int ready_count = poller->wait(ready, wait_ms);
+        const int ready_count = poller->wait(ready, 100);
         if (ready_count < 0) {
-            std::printf("[rts] poller 出错，退出\n");
+            std::printf("[rts] poller error, exiting\n");
             break;
         }
 
@@ -231,27 +297,19 @@ int main(int argc, char** argv) {
                 while (true) {
                     Socket connection = listener.accept_connection();
                     if (!connection.valid()) break;
-
                     if (!connection.set_no_delay(true)) {
-                        std::printf("[rts] 设置 TCP_NODELAY 失败（不影响功能）\n");
+                        std::printf("[rts] TCP_NODELAY failed (not fatal)\n");
                     }
                     const SocketHandle handle = connection.handle();
                     poller->add(handle, kPollRead);
                     auto inserted = clients.emplace(handle, Client(std::move(connection)));
                     Client& client = inserted.first->second;
-
-                    send(wire::Msg::S2C_Welcome,
-                         wire::encode_welcome(0, use_ai ? kPlayers - 1 : 0, 1, kBuildStamp, true,
-                                              true),
-                         client);
-                    std::printf("[rts] build=%s\n", kBuildStamp.c_str());
-                    send(wire::Msg::S2C_CardPool, wire::encode_card_pool(true, true), client);
-                    send(wire::Msg::S2C_UnitTable, wire::encode_unit_table(), client);
-                    std::printf("[rts] 客户端接入 (fd=%lld)\n", static_cast<long long>(handle));
+                    send(RtsMsg::S2C_Welcome,
+                         hex::wire::encode_welcome(kBuildStamp, use_ai ? 3 : 0, 1), client);
+                    std::printf("[rts] client connected (fd=%lld) welcome mode=3 build=%s\n",
+                                static_cast<long long>(handle), kBuildStamp.c_str());
                     std::fflush(stdout);
                 }
-                // 新连接刚排进去的 Welcome / CardPool 必须立刻刷出去，
-                // 否则客户端在等服务端、服务端在等客户端。
                 for (auto& entry : clients) entry.second.channel.flush();
                 continue;
             }
@@ -263,256 +321,207 @@ int main(int argc, char** argv) {
             if ((event.flags & kPollRead) != 0) {
                 std::vector<Frame> frames;
                 if (!client.channel.read_frames(frames)) {
-                    std::printf("[rts] 连接断开 (fd=%lld)\n",
+                    std::printf("[rts] client disconnected (fd=%lld)\n",
                                 static_cast<long long>(event.handle));
                     std::fflush(stdout);
-                    if (client.in_match) session.in_match = false;
-                    if (owner_handle == event.handle) owner_handle = kInvalidSocket;
+                    if (owner_handle == event.handle) {
+                        owner_handle = kInvalidSocket;
+                        session.in_match = false;
+                    }
                     poller->remove(event.handle);
                     clients.erase(it);
                     continue;
                 }
 
                 for (const Frame& frame : frames) {
-                    const auto msg = static_cast<wire::Msg>(frame.cmd);
-                    // 一张桌子只认占位的那个连接：别的客户端不能改共享 Session。
-                    if (owner_handle != kInvalidSocket && owner_handle != event.handle &&
-                        msg != wire::Msg::C2S_PrototypeStart) {
-                        send(wire::Msg::S2C_Error, wire::encode_error("table busy, try later"),
+                    const auto msg = static_cast<RtsMsg>(frame.cmd);
+                    const bool owner = owner_handle == kInvalidSocket || owner_handle == event.handle;
+
+                    if (msg == RtsMsg::C2S_PrototypeStart) {  // 132 Start
+                        if (!owner) {
+                            send_error(client, "table busy, try later");
+                            break;
+                        }
+                        if (frame.payload.size() != 1) {
+                            send_error(client, "bad start");
+                            break;
+                        }
+                        const int color = static_cast<unsigned char>(frame.payload[0]);
+                        if (color < 0 || color >= hex::kHexPlayers) {
+                            send_error(client, "bad color");
+                            break;
+                        }
+                        if (session.in_match && !session.match.finished()) {
+                            send_error(client, "match in progress");
+                            break;
+                        }
+                        owner_handle = event.handle;
+                        client.in_match = true;
+                        start_match(session, client, color);
+                        break;
+                    }
+
+                    if (msg == RtsMsg::C2S_Rematch) {  // 109
+                        if (owner_handle != event.handle || !session.in_match) {
+                            send_error(client, "no match to rematch");
+                            break;
+                        }
+                        if (!frame.payload.empty()) {
+                            send_error(client, "bad rematch");
+                            break;
+                        }
+                        start_match(session, client, session.color0);
+                        break;
+                    }
+
+                    // 其余指令只认占桌者，并且必须有一局进行中的对局。
+                    if (owner_handle != event.handle) {
+                        send_error(client, "table busy, try later");
+                        break;
+                    }
+                    if (!session.in_match) {
+                        send_error(client, "no match");
+                        break;
+                    }
+
+                    const auto reject_bad = [&](const char* why) {
+                        (void)why;
+                        send(RtsMsg::S2C_ActionAck,
+                             hex::wire::encode_action_reply(
+                                 static_cast<std::uint16_t>(frame.cmd), PlayResult::BadCommand),
                              client);
-                        continue;
-                    }
-                    if (session.in_match && session.paused && msg != wire::Msg::C2S_SetPause &&
-                        msg != wire::Msg::C2S_Rematch) {
-                        send(wire::Msg::S2C_Error, wire::encode_error("match paused"), client);
-                        continue;
-                    }
+                    };
+
                     switch (msg) {
-                        case wire::Msg::C2S_Deck: {
-                            // 地区争夺使用固定 6 张牌库；旧构筑命令不得开启新对局。
-                            send(wire::Msg::S2C_Error,
-                                 wire::encode_error("deck not required in region match"), client);
-                            break;
-                        }
-                        case wire::Msg::C2S_PrototypeStart: {
-                            // C2S_Start：u8 alliance。旧客户端可能仍附带有序牌库
-                            // (u8 count + u16×count)；可以容忍但完全忽略，服务端固定发 6 张。
-                            if (frame.payload.empty()) {
-                                send(wire::Msg::S2C_Error, wire::encode_error("bad start"), client);
-                                break;
-                            }
-                            const auto alliance = static_cast<std::uint8_t>(frame.payload[0]);
-                            if (alliance >= static_cast<std::uint8_t>(Alliance::Count)) {
-                                send(wire::Msg::S2C_Error, wire::encode_error("bad alliance"), client);
-                                break;
-                            }
-                            if (owner_handle != kInvalidSocket) {
-                                send(wire::Msg::S2C_Error, wire::encode_error("table busy, try later"), client);
-                                break;
-                            }
-                            session.player_alliance = static_cast<Alliance>(alliance);
-                            client.in_match = true;
-                            owner_handle = event.handle;
-                            start_match(session, client, use_ai, next_tick);
-                            break;
-                        }
-                        case wire::Msg::C2S_SetPause: {
-                            if (owner_handle != event.handle || !session.in_match) {
-                                send(wire::Msg::S2C_Error, wire::encode_error("pause unavailable"), client);
-                                break;
-                            }
-                            if (frame.payload.size() != 1 ||
-                                (frame.payload[0] != '\0' && frame.payload[0] != '\1')) {
-                                send(wire::Msg::S2C_Error, wire::encode_error("bad pause"), client);
-                                break;
-                            }
-                            const bool paused = frame.payload[0] == '\1';
-                            if (session.paused && !paused) {
-                                // 从下一帧继续，暂停期间流逝的时间不补算。
-                                next_tick = Clock::now() + kTickInterval;
-                            }
-                            session.paused = paused;
-                            send(wire::Msg::S2C_PauseState, frame.payload, client);
-                            break;
-                        }
-                        case wire::Msg::C2S_Play: {
+                        case RtsMsg::C2S_Play: {  // 105 Deploy
                             int slot = 0;
-                            int x = 0;
-                            int y = 0;
-                            if (!wire::decode_play(frame.payload, slot, x, y)) {
-                                send(wire::Msg::S2C_Error, wire::encode_error("bad play"), client);
+                            int col = 0;
+                            int row = 0;
+                            if (!hex::wire::decode_deploy(frame.payload, slot, col, row)) {
+                                reject_bad("bad deploy");
                                 break;
                             }
-                            const PlayResult result = session.sim.play_card(0, slot, x, y);
-                            send(wire::Msg::S2C_PlayAck, wire::encode_play_ack(slot, result),
+                            const PlayResult result = session.match.deploy(
+                                0, slot, hex::offset_to_axial(col, row));
+                            send(RtsMsg::S2C_ActionAck,
+                                 hex::wire::encode_action_reply(
+                                     static_cast<std::uint16_t>(frame.cmd), result),
                                  client);
+                            if (result == PlayResult::Ok) send_snapshot(session, client);
                             break;
                         }
-                        case wire::Msg::C2S_Rematch: {
-                            if (!client.in_match) break;
-                            start_match(session, client, use_ai, next_tick);
-                            std::printf("[rts] 再来一局\n");
-                            std::fflush(stdout);
-                            break;
-                        }
-                        // ---- 旧工具栏 / 原型命令：地区战一律拒绝，不改变新对局 ----
-                        case wire::Msg::C2S_SetUnit:
-                            send(wire::Msg::S2C_SetUnitAck,
-                                 wire::encode_hq_ack(PlayResult::Locked), client);
-                            break;
-                        case wire::Msg::C2S_SetRally:
-                            send(wire::Msg::S2C_SetRallyAck,
-                                 wire::encode_hq_ack(PlayResult::Locked), client);
-                            break;
-                        case wire::Msg::C2S_BuildTower:
-                            send(wire::Msg::S2C_BuildTowerAck,
-                                 wire::encode_hq_ack(PlayResult::Locked), client);
-                            break;
-                        case wire::Msg::C2S_BuildBarracks:
-                            send(wire::Msg::S2C_BuildBarracksAck,
-                                 wire::encode_hq_ack(PlayResult::Locked), client);
-                            break;
-                        case wire::Msg::C2S_PrototypeTruce:
-                            send(wire::Msg::S2C_PrototypeTruceAck,
-                                 wire::encode_hq_ack(PlayResult::Locked), client);
-                            break;
-                        case wire::Msg::C2S_Discard:
-                            send(wire::Msg::S2C_DiscardAck,
-                                 wire::encode_play_ack(0, PlayResult::Locked), client);
-                            break;
-                        case wire::Msg::C2S_Hq:
-                            send(wire::Msg::S2C_HqAck,
-                                 wire::encode_hq_ack(PlayResult::Locked), client);
-                            break;
-                        case wire::Msg::C2S_SquadOrder: {
-                            int x = 0;
-                            int y = 0;
-                            if (frame.payload.size() != 6 ||
-                                !wire::decode_hq(frame.payload.substr(2), x, y)) {
-                                send(wire::Msg::S2C_Error, wire::encode_error("bad squad order"), client);
+                        case RtsMsg::C2S_BuildTower: {  // 123 BuildArrow
+                            int col = 0;
+                            int row = 0;
+                            if (!hex::wire::decode_build_arrow(frame.payload, col, row)) {
+                                reject_bad("bad build");
                                 break;
                             }
-                            const int slot = static_cast<std::uint8_t>(frame.payload[0]);
-                            const auto order = static_cast<SquadOrder>(static_cast<std::uint8_t>(frame.payload[1]));
-                            const PlayResult result =
-                                session.sim.order_prototype_squad(0, slot, order, x, y);
-                            send(wire::Msg::S2C_SquadOrderAck, wire::encode_hq_ack(result), client);
-                            break;
-                        }
-                        case wire::Msg::C2S_PrototypeBuild: {
-                            int x = 0;
-                            int y = 0;
-                            if (frame.payload.size() != 5 ||
-                                !wire::decode_hq(frame.payload.substr(1), x, y)) {
-                                send(wire::Msg::S2C_Error, wire::encode_error("bad support build"), client);
-                                break;
-                            }
-                            const auto build = static_cast<PrototypeBuild>(
-                                static_cast<std::uint8_t>(frame.payload[0]));
-                            const PlayResult result =
-                                session.sim.build_prototype_support(0, build, x, y);
-                            send(wire::Msg::S2C_PrototypeBuildAck, wire::encode_hq_ack(result),
+                            const PlayResult result = session.match.build_arrow(
+                                0, hex::offset_to_axial(col, row));
+                            send(RtsMsg::S2C_ActionAck,
+                                 hex::wire::encode_action_reply(
+                                     static_cast<std::uint16_t>(frame.cmd), result),
                                  client);
+                            if (result == PlayResult::Ok) send_snapshot(session, client);
                             break;
                         }
-                        case wire::Msg::C2S_Repair: {
-                            int kind = 0;
-                            int index = 0;
-                            if (!wire::decode_demolish(frame.payload, kind, index)) {
-                                send(wire::Msg::S2C_Error, wire::encode_error("bad repair"), client);
+                        case RtsMsg::C2S_Upgrade: {  // 116 Evolve
+                            int branch = 0;
+                            if (!hex::wire::decode_evolve(frame.payload, branch)) {
+                                reject_bad("bad evolve");
                                 break;
                             }
-                            send(wire::Msg::S2C_RepairAck,
-                                 wire::encode_demolish_ack(kind, index, PlayResult::Locked),
+                            const PlayResult result = session.match.evolve(0, branch);
+                            send(RtsMsg::S2C_ActionAck,
+                                 hex::wire::encode_action_reply(
+                                     static_cast<std::uint16_t>(frame.cmd), result),
                                  client);
+                            if (result == PlayResult::Ok) send_snapshot(session, client);
                             break;
                         }
-                        case wire::Msg::C2S_Upgrade: {
-                            if (frame.payload.size() < 1) {
-                                send(wire::Msg::S2C_Error, wire::encode_error("bad upgrade"), client);
+                        case RtsMsg::C2S_EndTurn: {  // 141
+                            if (!frame.payload.empty()) {
+                                reject_bad("bad end turn");
                                 break;
                             }
-                            // 地区战：一个字节 = 进化分支 0..3。
-                            const int branch = static_cast<std::uint8_t>(frame.payload[0]);
-                            const PlayResult result = session.sim.upgrade(0, branch);
-                            const int taken =
-                                session.sim.region().branch_selected(0, branch) ? 1 : 0;
-                            send(wire::Msg::S2C_UpgradeAck,
-                                 wire::encode_upgrade_ack(branch, taken, result), client);
-                            break;
-                        }
-                        case wire::Msg::C2S_Demolish: {
-                            int kind = 0;
-                            int index = 0;
-                            if (!wire::decode_demolish(frame.payload, kind, index)) {
-                                send(wire::Msg::S2C_Error, wire::encode_error("bad demolish"), client);
-                                break;
-                            }
-                            send(wire::Msg::S2C_DemolishAck,
-                                 wire::encode_demolish_ack(kind, index, PlayResult::Locked),
+                            const PlayResult result = session.match.end_turn(0);
+                            send(RtsMsg::S2C_ActionAck,
+                                 hex::wire::encode_action_reply(
+                                     static_cast<std::uint16_t>(frame.cmd), result),
                                  client);
+                            if (result == PlayResult::Ok) {
+                                send_snapshot(session, client);
+                                pump_ai(session, client, use_ai);
+                            }
                             break;
                         }
+                        case RtsMsg::C2S_Move: {  // 142
+                            std::uint16_t squad_id = 0;
+                            int col = 0;
+                            int row = 0;
+                            if (!hex::wire::decode_move(frame.payload, squad_id, col, row)) {
+                                reject_bad("bad move");
+                                break;
+                            }
+                            const PlayResult result = session.match.move_squad(
+                                0, squad_id, hex::offset_to_axial(col, row));
+                            send(RtsMsg::S2C_ActionAck,
+                                 hex::wire::encode_action_reply(
+                                     static_cast<std::uint16_t>(frame.cmd), result),
+                                 client);
+                            if (result == PlayResult::Ok) send_snapshot(session, client);
+                            break;
+                        }
+                        case RtsMsg::C2S_Attack: {  // 143
+                            std::uint16_t squad_id = 0;
+                            int col = 0;
+                            int row = 0;
+                            if (!hex::wire::decode_attack(frame.payload, squad_id, col, row)) {
+                                reject_bad("bad attack");
+                                break;
+                            }
+                            const PlayResult result = session.match.attack(
+                                0, squad_id, hex::offset_to_axial(col, row));
+                            send(RtsMsg::S2C_ActionAck,
+                                 hex::wire::encode_action_reply(
+                                     static_cast<std::uint16_t>(frame.cmd), result),
+                                 client);
+                            if (result == PlayResult::Ok) send_snapshot(session, client);
+                            break;
+                        }
+                        case RtsMsg::C2S_Deck:
+                            send_error(client, "deck not required in hex match");
+                            break;
                         default:
+                            send_error(client, "unsupported command in hex mode 3");
                             break;
                     }
                 }
             }
 
             if (!client.channel.flush()) {
-                if (client.in_match) session.in_match = false;
-                if (owner_handle == event.handle) owner_handle = kInvalidSocket;
+                if (owner_handle == event.handle) {
+                    owner_handle = kInvalidSocket;
+                    session.in_match = false;
+                }
                 poller->remove(event.handle);
                 clients.erase(it);
             }
         }
 
-        // ---- 定时推进模拟 ---------------------------------------------------
-        if (session.in_match && !session.paused) {
-            const auto now = Clock::now();
-            int steps = 0;
-            while (now >= next_tick && steps < 3) {
-                if (use_ai) {
-                    for (int p = 1; p < kPlayers; ++p) {
-                        session.brains[static_cast<std::size_t>(p)].update(session.sim);
-                    }
+        // 上一批 AI 动作可能因批次上限而暂停；只要还轮到 AI，就在下一轮主循环继续。
+        if (session.in_match && !session.match.finished() &&
+            owner_handle != kInvalidSocket) {
+            const auto owner_it = clients.find(owner_handle);
+            if (owner_it != clients.end() && session.match.active() > 0) {
+                pump_ai(session, owner_it->second, use_ai);
+                if (!owner_it->second.channel.flush()) {
+                    session.in_match = false;
+                    owner_handle = kInvalidSocket;
+                    poller->remove(owner_it->first);
+                    clients.erase(owner_it);
                 }
-                session.sim.advance();
-                next_tick += kTickInterval;
-                ++steps;
-            }
-            if (now > next_tick + std::chrono::milliseconds(250)) {
-                next_tick = now + kTickInterval;
-            }
-
-            if (steps > 0) {
-                for (auto& entry : clients) {
-                    if (!entry.second.in_match) continue;
-                    send(wire::Msg::S2C_Snapshot, wire::encode_snapshot(session.sim, 0),
-                         entry.second);
-                    // 领地掩码：版本变了才发（开局 / 每次抢到片区都会变）
-                    const int mask_version = session.sim.territory_version(0);
-                    if (entry.second.territory_version != mask_version) {
-                        entry.second.territory_version = mask_version;
-                        send(wire::Msg::S2C_Territory, wire::encode_territory(session.sim, 0),
-                             entry.second);
-                    }
-                    entry.second.channel.flush();
-                }
-            }
-
-            if (session.sim.phase() == MatchPhase::Finished && !session.over_sent) {
-                session.over_sent = true;
-                session.in_match = false;
-                for (auto& entry : clients) {
-                    if (!entry.second.in_match) continue;
-                    send(wire::Msg::S2C_MatchOver, wire::encode_match_over(session.sim),
-                         entry.second);
-                    entry.second.channel.flush();
-                }
-                std::printf("[rts] 对局结束：胜者 %d（%s），用了 %.1f 秒\n", session.sim.winner(),
-                            to_string(session.sim.reason()), session.sim.tick() / 20.0);
-                std::fflush(stdout);
             }
         }
 
@@ -529,6 +538,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::printf("[rts] 退出\n");
+    std::printf("[rts] exit\n");
     return 0;
 }

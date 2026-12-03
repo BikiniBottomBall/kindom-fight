@@ -1,0 +1,361 @@
+# Hex 主界面脱网夹具：颜色大厅、快照 HUD、真实点击载荷、独立 AP、手牌替换、
+# 版本横幅、掷骰/顺序和结算。所有命令都记录在 sent_actions 里，不需要 socket。
+extends SceneTree
+
+const Main = preload("res://scripts/hex_main.gd")
+const HexWire = preload("res://scripts/hex_wire.gd")
+const HexRules = preload("res://scripts/hex_rules.gd")
+const Fixture = preload("res://tests/hex_fixture.gd")
+
+var _passed := 0
+var _failed := 0
+
+
+func _initialize() -> void:
+	print("运行 hex 主界面/点击载荷测试")
+	_run.call_deferred()
+
+
+func _run() -> void:
+	await _check_lobby_and_color()
+	await _check_flow_clicks_and_hud()
+	await _check_version_banners()
+	print("\n%d 通过 / %d 失败" % [_passed, _failed])
+	quit(1 if _failed > 0 else 0)
+
+
+func _new_main(auto := true) -> Node:
+	var main = Main.new()
+	main.auto_start = auto
+	main.server_port = 59999
+	root.add_child(main)
+	await process_frame
+	main.audio.enabled = false
+	main.reconnect_token += 1
+	if main.net != null:
+		main.net.queue_free()
+		main.net = null
+	return main
+
+
+func _check_lobby_and_color() -> void:
+	var main = await _new_main(false)
+	main._on_welcome(Fixture.welcome_bytes())
+	await process_frame
+	_ok(main.welcome_ok, "mode 3 WELCOME 被接受")
+	_ok(main.lobby_panel.visible, "交互模式先显示颜色大厅")
+	_ok(not main.hud_root.visible, "大厅阶段不显示对局 HUD")
+	_ok(not main.start_sent, "未点进入战场前不发送 Start")
+	_eq(main.lobby_color_buttons.size(), 4, "大厅有四个颜色")
+	_ok(not main.lobby_start.disabled, "WELCOME 后开始按钮可用")
+	main._on_lobby_color(2)
+	_eq(main.color_choice, 2, "选择绿方颜色 2")
+	main._on_start_pressed()
+	await process_frame
+	_ok(main.start_sent, "点进入战场后发送 Start")
+	_ok(not main.lobby_panel.visible, "开始后隐藏大厅")
+	_ok(main.hud_root.visible, "开始后显示 HUD")
+	var start: Dictionary = main.sent_actions[0]
+	_eq(int(start.cmd), HexWire.C2S_START, "首条命令是 Start")
+	_eq_hex(start.payload, "02", "Start 携带选择的颜色字节")
+	main._on_map(Fixture.map_bytes())
+	main._on_snapshot(Fixture.snapshot_bytes())
+	await process_frame
+	_ok(main.match_active, "Map + Snapshot 后进入对局")
+	main.free()
+	await process_frame
+
+
+func _check_flow_clicks_and_hud() -> void:
+	var main = await _new_main(true)
+	main._on_welcome(Fixture.welcome_bytes())
+	await process_frame
+	_ok(main.start_sent, "自动模式 WELCOME 后自动 Start")
+	_ok(not main.lobby_panel.visible, "自动模式跳过颜色大厅")
+	main.sent_actions.clear()
+	main._on_map(Fixture.map_bytes())
+	main._on_snapshot(Fixture.snapshot_bytes())
+	await process_frame
+
+	_ok(main.match_active, "夹具进入对局")
+	_ok(main.welcome_ok and main.map_ready, "WELCOME/Map 状态就绪")
+	_eq(main.board.map_data.cols, 25, "棋盘拿到 25 列")
+	_eq(main.board.map_data.rows, 19, "棋盘拿到 19 行")
+	_eq(main.hand_buttons.size(), 3, "固定三张手牌")
+	var info: Dictionary = main.hand_buttons[0].card
+	_eq(int(info.resource_cost), 1, "长矛卡显示 1 资源部署费")
+	_eq(int(info.ap), 0, "资源费不写进旧 AP 字段")
+	_eq(int(main.hand_buttons[1].card.resource_cost), 2, "弓手卡 2 资源")
+	_ok(str(main.hand_buttons[0].card.name).contains("长矛"), "长矛卡名")
+	_ok(str(main.hand_buttons[1].card.name).contains("弓"), "弓手卡名")
+
+	_ok(str(main.rolls_label.text).contains("21"), "HUD 显示第一颗骰子总点")
+	_ok(str(main.rolls_label.text).contains("37"), "HUD 显示四家掷骰")
+	_ok(str(main.order_label.text).contains("最终顺序"), "HUD 显示最终顺序")
+	_ok(str(main.order_label.text).contains("▶"), "顺序里标出当前行动席位")
+	_ok(str(main.turn_banner.text).contains("你的回合"), "你的回合横幅")
+	_ok(not main.end_turn_button.disabled, "你的回合 End Turn 可用")
+	_eq(int(main.snapshot.active), 0, "active 来自快照")
+
+	# 空地坐标：投影 → 点击 → 同一 odd-r。默认全图必须包含四角核心/家园格。
+	var all_centers := true
+	for r in 19:
+		for q in 25:
+			var cell := Vector2i(q, r)
+			var screen: Vector2 = main.board.world_to_screen(main.board.hex_center(cell))
+			if not main.board.VIEW_RECT.has_point(screen):
+				all_centers = false
+			elif main.board.hex_at_screen(screen) != cell:
+				all_centers = false
+	_ok(all_centers, "默认全图 475 个中心都在可视区且射线点回 odd-r")
+	for base in Fixture.BASES:
+		var cell := Vector2i(int(base.q), int(base.r))
+		var screen: Vector2 = main.board.world_to_screen(main.board.hex_center(cell))
+		_ok(main.board.VIEW_RECT.has_point(screen), "默认视图露出核心 %s" % str(cell))
+	var cursor: Vector2 = main.board.VIEW_RECT.get_center()
+	var anchor: Vector2 = main.board.screen_to_world(cursor)
+	main.board._zoom_at(1.25, cursor)
+	_ok(anchor.distance_to(main.board.screen_to_world(cursor)) < 0.5,
+		"滚轮缩放锚定光标下的世界点")
+	main.board.reset_view()
+
+	# 独立 AP：两支己方兵团各自显示自己的 ap/max。
+	main._select_unit(1)
+	_ok(str(main.unit_stats.text).contains("独立行动点 3/3"), "兵团 1 独立 AP 3/3")
+	main._select_unit(3)
+	_ok(str(main.unit_stats.text).contains("独立行动点 1/3"), "兵团 3 独立 AP 1/3")
+	main._cancel_selection()
+
+	# 手牌按槽位替换：同槽从 40 变 41，选中也留在槽位，不做本地洗牌。
+	main._on_hand_pressed(0)
+	_eq(main.selected_slot, 0, "选中槽 0")
+	main._on_snapshot(Fixture.snapshot_bytes({"revision": 2,
+		"hand": [41, 40, 41], "deck_count": 2}))
+	await process_frame
+	_eq(int(main.hand_buttons[0].card.id), HexRules.CARD_ARCHER, "槽 0 被服务端替换成弓手")
+	_eq(main.selected_slot, 0, "槽位选择不随卡牌身份漂移")
+	_ok(bool(main.hand_buttons[0].selected), "替换后槽 0 仍处于选中视觉")
+	main._cancel_selection()
+
+	# 真实鼠标点击部署格 → C2S_Deploy(slot,col,row)。
+	main._on_snapshot(Fixture.snapshot_bytes({"revision": 3}))
+	await process_frame
+	main._on_hand_pressed(0)
+	var deploy_cell: Vector2i = main.snapshot.deploy[0]
+	main.sent_actions.clear()
+	await _click_cell(main, deploy_cell)
+	await process_frame
+	var deploy := _last(main)
+	_eq(int(deploy.get("cmd", -1)), HexWire.C2S_DEPLOY, "点击绿色部署格产生 Deploy")
+	if deploy.has("payload"):
+		_eq(deploy.payload, HexWire.deploy(0, deploy_cell.x, deploy_cell.y),
+			"Deploy 载荷=槽+odd-r 坐标")
+
+	# 真实点击移动格 → C2S_Move(squad_id,col,row)。
+	main._on_snapshot(Fixture.snapshot_bytes({"revision": 4}))
+	await process_frame
+	main._select_unit(1)
+	var move: Vector3i = main.snapshot.units[0].moves[0]
+	main.sent_actions.clear()
+	await _click_cell(main, Vector2i(move.x, move.y))
+	await process_frame
+	var move_action := _last(main)
+	_eq(int(move_action.get("cmd", -1)), HexWire.C2S_MOVE, "点击绿色移动格产生 Move")
+	if move_action.has("payload"):
+		_eq(move_action.payload, HexWire.move(1, move.x, move.y),
+			"Move 载荷=兵团 id + 目标 odd-r 坐标")
+
+	# 真实点击红色目标 → C2S_Attack(squad_id,target col,row)。
+	main._on_snapshot(Fixture.snapshot_bytes({"revision": 5}))
+	await process_frame
+	main._select_unit(1)
+	var target: Vector2i = main.snapshot.units[0].targets[0]
+	main.sent_actions.clear()
+	await _click_cell(main, target)
+	await process_frame
+	var attack := _last(main)
+	_eq(int(attack.get("cmd", -1)), HexWire.C2S_ATTACK, "点击红色目标产生 Attack")
+	if attack.has("payload"):
+		_eq(attack.payload, HexWire.attack(1, target.x, target.y),
+			"Attack 载荷=兵团 id + 目标 odd-r 坐标")
+
+	# 真实点击绿色建造格 → C2S_BuildArrow(col,row)。
+	main._on_snapshot(Fixture.snapshot_bytes({"revision": 6}))
+	await process_frame
+	main._on_build_pressed()
+	var build_cell: Vector2i = main.snapshot.build[0]
+	main.sent_actions.clear()
+	await _click_cell(main, build_cell)
+	await process_frame
+	var build := _last(main)
+	_eq(int(build.get("cmd", -1)), HexWire.C2S_BUILD_ARROW, "点击绿色建造格产生 BuildArrow")
+	if build.has("payload"):
+		_eq(build.payload, HexWire.build_arrow(build_cell.x, build_cell.y),
+			"BuildArrow 载荷=odd-r 坐标")
+
+	# 非你回合：按钮/HUD 明确禁用，点手牌不产生命令。
+	main._cancel_selection()
+	main._on_snapshot(Fixture.snapshot_bytes({"revision": 7, "active": 1}))
+	await process_frame
+	_ok(main.end_turn_button.disabled, "AI 回合 End Turn 禁用")
+	_ok(str(main.turn_banner.text).contains("AI 回合"), "AI 回合横幅明确")
+	_ok(main.branch_buttons[1].disabled, "AI 回合进化按钮禁用")
+	main.sent_actions.clear()
+	main._on_hand_pressed(0)
+	_eq(main.selected_slot, -1, "AI 回合点手牌不进入选择")
+	_eq(main.sent_actions.size(), 0, "AI 回合点手牌不发送命令")
+
+	# 进化树：解锁 + 7 资源后按钮可用，点击发送 116。
+	var evolved := Fixture.base_snapshot()
+	evolved.players[0].resources = 7
+	evolved.players[0].earned = 7
+	evolved.players[0].territory = 2
+	evolved.players[0].passive_unlocked = true
+	evolved.players[0].evolution_unlocked = true
+	evolved.players[0].spear_form = 1
+	evolved.players[0].archer_form = 2
+	main._on_snapshot(JSON.stringify(evolved).to_utf8_buffer())
+	await process_frame
+	_ok(str(main.passive_label.text).contains("+10%"), "部署被动文案")
+	_ok(str(main.evolution_label.text).contains("已解锁"), "进化资格文案")
+	_ok(str(main.hand_buttons[0].card.name) == "守卫枪阵", "长矛卡显示守卫形态")
+	_ok(str(main.hand_buttons[1].card.name) == "速射弓队", "弓手卡显示速射形态")
+	_ok(main.branch_buttons[1].disabled, "已选守卫时另一长矛分支禁用")
+	# 弓手未选分支时，长射按钮应可用并发送分支 2。
+	evolved.players[0].archer_form = 0
+	main._on_snapshot(JSON.stringify(evolved).to_utf8_buffer())
+	await process_frame
+	_ok(not main.branch_buttons[2].disabled, "弓手未选分支且资源足够时可用")
+	main.sent_actions.clear()
+	main._on_branch_pressed(2)
+	await process_frame
+	var evolve := _last(main)
+	_eq(int(evolve.get("cmd", -1)), HexWire.C2S_EVOLVE, "进化按钮发送 116")
+	_eq_hex(evolve.payload, "02", "进化分支 2 字节")
+	_ok(str(main.cap_label.text).contains("箭塔上限 2"), "领地 2 时显示箭塔上限 2")
+	_ok(str(main.cap_label.text).contains("施工 1"), "显示施工中的箭塔")
+
+	# End Turn 与失败回执：失败不改变快照/选项。
+	main._on_snapshot(Fixture.snapshot_bytes({"revision": 8}))
+	await process_frame
+	main.sent_actions.clear()
+	main._on_end_turn_pressed()
+	await process_frame
+	_eq(int(_last(main).get("cmd", -1)), HexWire.C2S_END_TURN, "End Turn 发送 141")
+	main._on_action_reply(Fixture.action_reply(HexWire.C2S_END_TURN, 3, "not your turn"))
+	_ok(main.last_ack_result == 3, "失败回执记录 result=3")
+	_ok(not main.pending_command, "失败回执解除 pending")
+	_ok(str(main.toast_label.text).contains("not your turn"), "失败回执显示服务端原因")
+	main._on_snapshot(Fixture.snapshot_bytes({"revision": 9}))
+	await process_frame
+
+	# 结算：winner 由快照决定；Rematch 发 109。
+	main._on_snapshot(Fixture.snapshot_bytes({"revision": 10, "winner": 1}))
+	await process_frame
+	_ok(main.result_panel.visible, "winner 非 -2 打开结算")
+	_eq(str(main.result_label.text), "失败", "座位 0 输给红方")
+	_ok(str(main.result_detail.text).contains("红方"), "结算写明胜者")
+	main.sent_actions.clear()
+	main.rematch_button.pressed.emit()
+	await process_frame
+	_eq(int(_last(main).get("cmd", -1)), HexWire.C2S_REMATCH, "Rematch 发送 109")
+	_ok(not main.result_panel.visible, "Rematch 后关闭结算")
+	_ok(main.snapshot.is_empty(), "Rematch 后等待新快照")
+
+	main.free()
+	await process_frame
+
+
+func _check_version_banners() -> void:
+	var old_mode = await _new_main(false)
+	old_mode._on_welcome(Fixture.welcome_bytes(2))
+	await process_frame
+	_ok(old_mode.server_mismatch, "WELCOME mode 2 判版本不匹配")
+	_ok(old_mode.mismatch_panel.visible, "mode 2 显示重建/重启横幅")
+	_ok(str(old_mode.mismatch_detail.text).contains("mode=2"), "横幅写明收到的 mode")
+	_ok(str(old_mode.mismatch_detail.text).contains("build.ps1"), "横幅要求重新构建")
+	_ok(not old_mode.start_sent, "版本不匹配不发送 Start")
+	_ok(not old_mode.lobby_panel.visible, "版本不匹配隐藏颜色大厅")
+	old_mode.free()
+	await process_frame
+
+	var no_mode = await _new_main(false)
+	no_mode._on_welcome(Fixture.welcome_without_mode())
+	await process_frame
+	_ok(no_mode.server_mismatch, "缺 mode 的旧 WELCOME 被拒绝")
+	_ok(str(no_mode.mismatch_detail.text).contains("没有 mode"), "横幅说明缺 mode 字节")
+	no_mode.free()
+	await process_frame
+
+	var bad_map = await _new_main(true)
+	bad_map._on_welcome(Fixture.welcome_bytes())
+	bad_map._on_map(Fixture.map_bytes({"version": 2}))
+	await process_frame
+	_ok(bad_map.server_mismatch, "Map version 2 被拒绝")
+	_ok(str(bad_map.mismatch_detail.text).contains("Map version 2"), "横幅写明地图版本")
+	bad_map.free()
+	await process_frame
+
+	var bad_snapshot = await _new_main(true)
+	bad_snapshot._on_welcome(Fixture.welcome_bytes())
+	bad_snapshot._on_map(Fixture.map_bytes())
+	bad_snapshot._on_snapshot(Fixture.snapshot_bytes({"version": 2}))
+	await process_frame
+	_ok(bad_snapshot.server_mismatch, "Snapshot version 2 被拒绝")
+	_ok(str(bad_snapshot.mismatch_detail.text).contains("Snapshot version 2"),
+		"横幅写明快照版本")
+	bad_snapshot.free()
+	await process_frame
+
+
+# ---------------------------------------------------------------- 工具
+
+func _click_cell(main: Node, cell: Vector2i) -> void:
+	main.board.focus_cell(cell.x, cell.y)
+	await process_frame
+	var screen: Vector2 = main.board.world_to_screen(main.board.hex_center(cell))
+	_ok(main.board.VIEW_RECT.has_point(screen), "点击目标在棋盘视口内 %s" % str(cell))
+	var press := InputEventMouseButton.new()
+	press.button_index = MOUSE_BUTTON_LEFT
+	press.pressed = true
+	press.position = screen
+	press.global_position = screen
+	main.get_viewport().push_input(press, true)
+	var release := InputEventMouseButton.new()
+	release.button_index = MOUSE_BUTTON_LEFT
+	release.pressed = false
+	release.position = screen
+	release.global_position = screen
+	main.get_viewport().push_input(release, true)
+	await process_frame
+
+
+func _last(main: Node) -> Dictionary:
+	return main.sent_actions.back() if not main.sent_actions.is_empty() else {}
+
+
+func _eq_hex(actual: PackedByteArray, expected_hex: String, what: String) -> void:
+	var text := ""
+	for byte in actual:
+		text += "%02x" % byte
+	if text == expected_hex:
+		_passed += 1
+	else:
+		_failed += 1
+		printerr("  [FAIL] %s：实际 %s，期望 %s" % [what, text, expected_hex])
+
+
+func _ok(condition: bool, what: String) -> void:
+	if condition:
+		_passed += 1
+	else:
+		_failed += 1
+		printerr("  [FAIL] ", what)
+
+
+func _eq(actual: Variant, expected: Variant, what: String) -> void:
+	if actual == expected:
+		_passed += 1
+	else:
+		_failed += 1
+		printerr("  [FAIL] %s：实际 %s，期望 %s" % [what, str(actual), str(expected)])

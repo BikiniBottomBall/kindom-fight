@@ -11,7 +11,7 @@ config_version=5
 [application]
 
 config/name="kingdom_fight"
-config/description="45° 3D 战场与 2D 卡牌界面的 RTS 客户端。"
+config/description="45° 3D 尖顶六边形回合制卡牌客户端（mode 3）。"
 run/main_scene="res://scenes/Main.tscn"
 config/features=PackedStringArray("4.7", "GL Compatibility")
 
