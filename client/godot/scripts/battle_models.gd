@@ -157,9 +157,22 @@ func _tower(kind: int, accent: Color) -> void:
 	_box(Vector3(47, 6, 47), Vector3(0, 3, 0), ARMOR)
 	_cylinder(19, 13, 37, Vector3(0, 22, 0), ALLOY)
 	_cylinder(16, 16, 5, Vector3(0, 41, 0), accent)
-	var cap := [STEEL, Color("#ffc675"), Color("#9ee5ff")][clampi(kind, 0, 2)] as Color
+	var caps := [STEEL, Color("#ffc675"), Color("#9ee5ff"), Color("#c792ea"),
+		Color("#ff9c91"), Color("#c5ae69")]
+	var cap: Color = caps[clampi(kind, 0, caps.size() - 1)]
 	_box(Vector3(25, 12, 24), Vector3(0, 49, 0), cap)
 	_box(Vector3(7, 7, 27), Vector3(0, 48, -13), ARMOR)
+	match kind:
+		1:
+			# 资源塔：金色顶饰
+			_cylinder(7, 0, 14, Vector3(0, 59, 0), Color("#ffe2a7"), 4)
+		2, 4:
+			# 进化/英雄塔：更高尖顶
+			_cylinder(9, 0, 18, Vector3(0, 61, 0), cap.lightened(0.3), 6)
+		3:
+			# 法师塔：悬浮法球
+			_cylinder(6, 3, 4, Vector3(0, 60, 0), Color("#e4d2ff"), 6)
+			_cylinder(4, 0, 12, Vector3(0, 66, 0), Color("#c792ea"), 4)
 
 
 func _site(kind: int, accent: Color) -> void:

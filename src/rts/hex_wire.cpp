@@ -31,8 +31,47 @@ void append_move(std::string& out, Axial cell, int cost) {
 
 void append_bool(std::string& out, bool value) { out += value ? "true" : "false"; }
 
+void append_cells(std::string& out, const std::vector<Axial>& cells) {
+    for (std::size_t i = 0; i < cells.size(); ++i) {
+        if (i != 0) out += ',';
+        append_cell(out, cells[i]);
+    }
+}
+
 [[nodiscard]] const char* site_size_name(SiteSize size) {
     return size == SiteSize::Large ? "large" : "small";
+}
+
+[[nodiscard]] const char* tower_kind_name(int kind) {
+    switch (static_cast<HexBuildKind>(kind)) {
+        case HexBuildKind::Defense: return "defense";
+        case HexBuildKind::Resource: return "resource";
+        case HexBuildKind::Evolution: return "evolution";
+        case HexBuildKind::Magic: return "magic";
+        case HexBuildKind::Hero: return "hero";
+        case HexBuildKind::Barracks: return "barracks";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] const char* evolution_branch_name(int branch) {
+    switch (branch) {
+        case 0: return "守卫形态（长矛）";
+        case 1: return "突击形态（长矛）";
+        case 2: return "长射形态（弓手）";
+        case 3: return "速射形态（弓手）";
+        default: return "未知形态";
+    }
+}
+
+[[nodiscard]] const char* alliance_name(int color) {
+    switch (color) {
+        case 0: return "先锋军团";
+        case 1: return "联合商会";
+        case 2: return "灵能教团";
+        case 3: return "蜂群";
+        default: return "";
+    }
 }
 
 std::string json_escape(std::string_view input) {
@@ -78,6 +117,55 @@ void append_be16(std::string& out, std::uint16_t value) {
     return static_cast<int>(static_cast<std::int16_t>(read_be16(payload, offset)));
 }
 
+void append_hand_detail(std::string& out, const HexMatch& match, int viewer, int slot) {
+    const HexCard& card = match.hand_card(viewer, slot);
+    if (!card.valid()) {
+        out += "null";
+        return;
+    }
+    const HexCardInfo* info = hex_card_info(card.id);
+    if (info == nullptr) {
+        out += "null";
+        return;
+    }
+    out += "{\"id\":";
+    out += std::to_string(card.id);
+    out += ",\"name\":\"";
+    out += json_escape(info->name);
+    out += "\",\"kind\":\"";
+    out += hex_card_kind_name(info->kind);
+    out += "\",\"cost\":";
+    out += std::to_string(card.cost);
+    out += ",\"description\":\"";
+    out += json_escape(info->description);
+    out += "\",\"damage\":";
+    out += std::to_string(card.damage);
+    out += ",\"hp\":";
+    out += std::to_string(card.hp);
+    out += ",\"ap\":";
+    out += std::to_string(card.ap);
+    out += ",\"range\":";
+    out += std::to_string(card.range);
+    out += ",\"shots\":";
+    out += std::to_string(card.shots);
+    out += ",\"form\":";
+    out += std::to_string(card.form);
+    out += ",\"requires_target\":";
+    append_bool(out, info->requires_target);
+    out += ",\"targets\":[";
+    const std::vector<Axial> targets = match.play_targets(viewer, slot);
+    append_cells(out, targets);
+    out += "],\"modifier\":\"";
+    if (info->kind == HexCardKind::Unit) {
+        const int mask = hex_alliance_passive_mask(match.player(viewer).color, info->family);
+        bool applies = mask != 0;
+        // 费用被动只在这张牌确实被减费时才算“改变此牌”（最低 1）。
+        if (mask == 8) applies = card.cost < info->cost;
+        if (applies) out += json_escape(hex_alliance_passive_text(match.player(viewer).color));
+    }
+    out += "\"}";
+}
+
 }  // namespace
 
 std::string encode_welcome(const std::string& build_stamp, int ai_players, int human_players) {
@@ -89,7 +177,7 @@ std::string encode_welcome(const std::string& build_stamp, int ai_players, int h
     out.push_back(static_cast<char>(kHexPlayers));
     out.push_back(static_cast<char>(kHexDeckSize));
     out.push_back(static_cast<char>(kHexHandSize));
-    out.push_back(static_cast<char>(2));  // card pool count (spear + archer)
+    out.push_back(static_cast<char>(2));  // ordinary troop pool: spear + archer
     const auto length = static_cast<std::uint16_t>(
         std::min<std::size_t>(build_stamp.size(), 0xFFFF));
     append_be16(out, length);
@@ -100,7 +188,7 @@ std::string encode_welcome(const std::string& build_stamp, int ai_players, int h
 
 std::string encode_map_json(const HexMatch& match) {
     std::string out;
-    out.reserve(8192);
+    out.reserve(16384);
     out += "{\"version\":1,\"cols\":";
     out += std::to_string(match.map().cols);
     out += ",\"rows\":";
@@ -117,33 +205,108 @@ std::string encode_map_json(const HexMatch& match) {
         if (i != 0) out += ',';
         out += std::to_string(i < rotations.size() ? rotations[i] % 6 : 0);
     }
-    // 定稿规则对象：客户端允许旧地图缺 rules，旧规则只作旧服务器回退。
+    // 规则对象：旧键保留（值已随新规则更新），新键只做增量。
     out += "],\"rules\":{\"attack_cost\":";
     out += std::to_string(kHexAttackCost);
     out += ",\"capture_checks\":";
     out += std::to_string(kHexCaptureChecks);
-    out += ",\"passive_territory\":";
-    out += std::to_string(kHexPassiveTerritory);
-    out += ",\"passive_earned\":";
-    out += std::to_string(kHexPassiveEarned);
-    out += ",\"evolution_territory\":";
-    out += std::to_string(kHexEvolutionTerritory);
-    out += ",\"evolution_earned\":";
-    out += std::to_string(kHexEvolutionEarned);
-    out += ",\"evolution_cost\":";
+    out += ",\"passive_territory\":0,\"passive_earned\":0,\"evolution_territory\":0,"
+           "\"evolution_earned\":0,\"evolution_cost\":";
     out += std::to_string(kHexEvolutionCost);
     out += ",\"arrow_cost\":";
-    out += std::to_string(kHexArrowCost);
-    out += ",\"card_costs\":{\"40\":";
-    out += std::to_string(hex_card_cost(kHexCardSpear));
-    out += ",\"41\":";
-    out += std::to_string(hex_card_cost(kHexCardArcher));
+    out += std::to_string(kHexTowerCost);
+    out += ",\"tower_cost\":";
+    out += std::to_string(kHexTowerCost);
+    out += ",\"barracks_cost\":";
+    out += std::to_string(kHexBarracksCost);
+    out += ",\"core_hp\":";
+    out += std::to_string(kHexCoreHp);
+    out += ",\"structure_hp\":";
+    out += std::to_string(kHexStructureHp);
+    out += ",\"defense_damage\":";
+    out += std::to_string(kHexDefenseDamage);
+    out += ",\"defense_range\":";
+    out += std::to_string(kHexDefenseRange);
+    out += ",\"hero_quota\":";
+    out += std::to_string(kHexHeroQuota);
+    out += ",\"card_costs\":{";
+    bool first = true;
+    for (int card = kHexCardSpear; card <= kHexCardTrapJudgment; ++card) {
+        if (!hex_card_valid(card)) continue;
+        if (!first) out += ',';
+        first = false;
+        out += '"' + std::to_string(card) + "\":" + std::to_string(hex_card_cost(card));
+    }
+    out += "},\"production_turns\":{";
+    const std::array<std::array<int, 2>, 6> durations{{
+        {kHexCardSpear, kHexSpearProductionTurns},
+        {kHexCardArcher, kHexArcherProductionTurns},
+        {kHexCardBlast, kHexSpellProductionTurns},
+        {kHexCardTrapGeo, kHexTrapProductionTurns},
+        {kHexCardHeroGuard, kHexHeroProductionTurns},
+        {kHexCardHeroSupply, kHexHeroProductionTurns},
+    }};
+    for (std::size_t i = 0; i < durations.size(); ++i) {
+        if (i != 0) out += ',';
+        out += '"' + std::to_string(durations[i][0]) + "\":" +
+               std::to_string(durations[i][1]);
+    }
     out += "},\"terrain_costs\":[";
     for (std::size_t i = 0; i < kHexTerrainCosts.size(); ++i) {
         if (i != 0) out += ',';
         out += std::to_string(kHexTerrainCosts[i]);
     }
-    out += "]},\"bases\":[";
+    out += "]},\"cards\":[";
+    bool first_card = true;
+    for (int card = kHexCardSpear; card <= kHexCardTrapJudgment; ++card) {
+        const HexCardInfo* info = hex_card_info(card);
+        if (info == nullptr) continue;
+        if (!first_card) out += ',';
+        first_card = false;
+        out += "{\"id\":";
+        out += std::to_string(info->id);
+        out += ",\"name\":\"";
+        out += json_escape(info->name);
+        out += "\",\"kind\":\"";
+        out += hex_card_kind_name(info->kind);
+        out += "\",\"cost\":";
+        out += std::to_string(info->cost);
+        out += ",\"description\":\"";
+        out += json_escape(info->description);
+        out += "\",\"damage\":";
+        out += std::to_string(info->damage);
+        out += ",\"hp\":";
+        out += std::to_string(info->hp);
+        out += ",\"ap\":";
+        out += std::to_string(info->ap);
+        out += ",\"range\":";
+        out += std::to_string(info->range);
+        out += ",\"requires_target\":";
+        append_bool(out, info->requires_target);
+        out += '}';
+    }
+    out += "],\"alliance_passives\":[";
+    for (int color = 0; color < kHexPlayers; ++color) {
+        if (color != 0) out += ',';
+        out += "{\"color\":";
+        out += std::to_string(color);
+        out += ",\"name\":\"";
+        out += alliance_name(color);
+        out += "\",\"passive\":\"";
+        out += json_escape(hex_alliance_passive_text(color));
+        out += "\"}";
+    }
+    out += "],\"event_cells\":[";
+    for (std::size_t i = 0; i < match.event_cells().size(); ++i) {
+        if (i != 0) out += ',';
+        const auto offset = axial_to_offset(match.event_cells()[i].cell);
+        out += "{\"q\":";
+        out += std::to_string(offset[0]);
+        out += ",\"r\":";
+        out += std::to_string(offset[1]);
+        out += '}';
+    }
+    out += "],\"bases\":[";
     for (int seat = 0; seat < kHexPlayers; ++seat) {
         if (seat != 0) out += ',';
         const HexPlayer& player = match.player(seat);
@@ -169,7 +332,6 @@ std::string encode_map_json(const HexMatch& match) {
         out += std::to_string(offset[0]);
         out += ",\"r\":";
         out += std::to_string(offset[1]);
-        // OMP 契约：size 为 small/large，income 为正整数 1/2。
         out += ",\"size\":\"";
         out += site_size_name(site.size);
         out += "\",\"income\":";
@@ -194,7 +356,7 @@ std::string encode_snapshot_json(const HexMatch& match, int viewer) {
     const bool viewer_turn = match.started() && !match.finished() && match.active() == viewer;
 
     std::string out;
-    out.reserve(16384);
+    out.reserve(32768);
     out += "{\"version\":1,\"viewer\":";
     out += std::to_string(viewer);
     out += ",\"revision\":";
@@ -237,6 +399,8 @@ std::string encode_snapshot_json(const HexMatch& match, int viewer) {
         const HexPlayer& player = match.player(seat);
         out += "{\"owner\":";
         out += std::to_string(seat);
+        out += ",\"color\":";
+        out += std::to_string(player.color);
         out += ",\"hp\":";
         out += std::to_string(player.hp);
         out += ",\"max_hp\":";
@@ -255,6 +419,10 @@ std::string encode_snapshot_json(const HexMatch& match, int viewer) {
         append_bool(out, player.passive_unlocked);
         out += ",\"evolution_unlocked\":";
         append_bool(out, player.evolution_unlocked);
+        out += ",\"discarded\":";
+        append_bool(out, player.discarded_this_turn);
+        out += ",\"hero_quota\":";
+        out += std::to_string(player.hero_quota);
         out += '}';
     }
 
@@ -263,6 +431,11 @@ std::string encode_snapshot_json(const HexMatch& match, int viewer) {
     for (int slot = 0; slot < kHexHandSize; ++slot) {
         if (slot != 0) out += ',';
         out += std::to_string(me.hand[static_cast<std::size_t>(slot)]);
+    }
+    out += "],\"hand_details\":[";
+    for (int slot = 0; slot < kHexHandSize; ++slot) {
+        if (slot != 0) out += ',';
+        append_hand_detail(out, match, viewer, slot);
     }
     out += "],\"deck_count\":";
     out += std::to_string(me.deck.size());
@@ -306,6 +479,8 @@ std::string encode_snapshot_json(const HexMatch& match, int viewer) {
         out += std::to_string(squad.range);
         out += ",\"damage\":";
         out += std::to_string(squad.damage);
+        out += ",\"shots\":";
+        out += std::to_string(squad.shots);
         out += ",\"moves\":[";
         if (viewer_turn && squad.owner == viewer) {
             const std::vector<MoveOption> moves = match.moves_for(squad);
@@ -336,6 +511,7 @@ std::string encode_snapshot_json(const HexMatch& match, int viewer) {
         if (i != 0) out += ',';
         const HexTower& tower = *towers_list[i];
         const auto offset = axial_to_offset(tower.pos);
+        const bool owned = tower.owner == viewer;
         out += "{\"id\":";
         out += std::to_string(tower.id);
         out += ",\"owner\":";
@@ -352,7 +528,52 @@ std::string encode_snapshot_json(const HexMatch& match, int viewer) {
         append_bool(out, tower.ready);
         out += ",\"range\":";
         out += std::to_string(tower.range);
-        out += '}';
+        out += ",\"kind\":";
+        out += std::to_string(tower.kind);
+        out += ",\"kind_name\":\"";
+        out += tower_kind_name(tower.kind);
+        out += "\",\"damage\":";
+        out += std::to_string(tower.damage);
+        out += ",\"site_id\":";
+        out += std::to_string(tower.site_id);
+        out += ",\"production\":";
+        out += std::to_string(tower.production);
+        out += ",\"training\":";
+        out += std::to_string(tower.training);
+        out += ",\"remaining\":";
+        out += std::to_string(tower.remaining);
+        out += ",\"research\":";
+        out += std::to_string(tower.research_branch);
+        out += ",\"production_choices\":[";
+        if (owned) {
+            const std::vector<int> choices =
+                match.production_choices_for(tower.kind, tower.owner);
+            for (std::size_t c = 0; c < choices.size(); ++c) {
+                if (c != 0) out += ',';
+                const HexCardInfo* info = hex_card_info(choices[c]);
+                out += "{\"id\":";
+                out += std::to_string(choices[c]);
+                out += ",\"name\":\"";
+                out += json_escape(info != nullptr ? info->name : "");
+                out += "\"}";
+            }
+        }
+        out += "],\"evolution_choices\":[";
+        if (owned && tower.kind == static_cast<int>(HexBuildKind::Evolution) &&
+            tower.research_branch < 0) {
+            const std::vector<int> branches = match.available_evolution_branches(viewer);
+            for (std::size_t b = 0; b < branches.size(); ++b) {
+                if (b != 0) out += ',';
+                out += "{\"id\":";
+                out += std::to_string(branches[b]);
+                out += ",\"name\":\"";
+                out += evolution_branch_name(branches[b]);
+                out += "\",\"cost\":";
+                out += std::to_string(kHexEvolutionCost);
+                out += '}';
+            }
+        }
+        out += "]}";
     }
 
     out += "],\"sites\":[";
@@ -369,29 +590,71 @@ std::string encode_snapshot_json(const HexMatch& match, int viewer) {
         out += std::to_string(site.progress);
         out += ",\"contested\":";
         append_bool(out, site.contested);
-        // OMP 契约：存活守军数；>0 时区域受保护、不可开始/完成占领。
         out += ",\"guards_remaining\":";
         out += std::to_string(match.guards_remaining(site.id));
         out += '}';
     }
 
     out += "],\"deploy\":[";
-    if (viewer_turn) {
-        const std::vector<Axial> cells = match.deploy_cells(viewer);
-        for (std::size_t i = 0; i < cells.size(); ++i) {
-            if (i != 0) out += ',';
-            append_cell(out, cells[i]);
-        }
-    }
+    if (viewer_turn) append_cells(out, match.deploy_cells(viewer));
     out += "],\"build\":[";
-    if (viewer_turn) {
-        const std::vector<Axial> cells = match.build_cells(viewer);
-        for (std::size_t i = 0; i < cells.size(); ++i) {
-            if (i != 0) out += ',';
-            append_cell(out, cells[i]);
-        }
+    if (viewer_turn) append_cells(out, match.build_cells(viewer));
+    out += "],\"barracks_build\":[";
+    if (viewer_turn) append_cells(out, match.barracks_build_cells(viewer));
+    out += "],\"can_discard\":";
+    append_bool(out, match.can_discard(viewer));
+
+    // OMP 约定：效果统一放在顶层 effects 对象里。
+    out += ",\"effects\":{\"event_cells\":[";
+    for (std::size_t i = 0; i < match.event_cells().size(); ++i) {
+        if (i != 0) out += ',';
+        const HexEventCell& event = match.event_cells()[i];
+        const auto offset = axial_to_offset(event.cell);
+        out += "{\"q\":";
+        out += std::to_string(offset[0]);
+        out += ",\"r\":";
+        out += std::to_string(offset[1]);
+        out += ",\"used\":";
+        append_bool(out, event.used);
+        out += '}';
+    }
+    out += "],\"traps\":[";
+    bool first_trap = true;
+    for (const HexTrap& trap : match.traps()) {
+        if (trap.owner != viewer) continue;  // 只下发观察者自己的暗置陷阱
+        if (!first_trap) out += ',';
+        first_trap = false;
+        const auto offset = axial_to_offset(trap.pos);
+        out += "{\"id\":";
+        out += std::to_string(trap.id);
+        out += ",\"card\":";
+        out += std::to_string(trap.card);
+        out += ",\"q\":";
+        out += std::to_string(offset[0]);
+        out += ",\"r\":";
+        out += std::to_string(offset[1]);
+        out += ",\"scope_site\":";
+        out += std::to_string(trap.scope_site);
+        out += '}';
+    }
+    out += "],\"blocked\":[";
+    // 仅下发 HexSeal 格子；单位/建筑占位由 units/towers/cores 表达。
+    for (std::size_t i = 0; i < match.seals().size(); ++i) {
+        if (i != 0) out += ',';
+        append_cell(out, match.seals()[i].cell);
+    }
+    out += "],\"weather\":";
+    append_bool(out, match.weather());
+    out += ",\"log\":[";
+    const std::vector<std::string>& log = match.log();
+    for (std::size_t i = 0; i < log.size(); ++i) {
+        if (i != 0) out += ',';
+        out += '"';
+        out += json_escape(log[i]);
+        out += '"';
     }
     out += "]}";
+    out += '}';
     return out;
 }
 
@@ -439,6 +702,44 @@ bool decode_move(const std::string& payload, std::uint16_t& squad_id, int& col, 
 
 bool decode_attack(const std::string& payload, std::uint16_t& squad_id, int& col, int& row) {
     return decode_move(payload, squad_id, col, row);
+}
+
+bool decode_hex_command(const std::string& payload, HexCommand& out) {
+    if (payload.empty()) return false;
+    const int subcommand = static_cast<unsigned char>(payload[0]);
+    switch (subcommand) {
+        case 1:
+            if (payload.size() != 6) return false;
+            out.subcommand = 1;
+            out.kind = static_cast<unsigned char>(payload[1]);
+            out.col = read_i16(payload, 2);
+            out.row = read_i16(payload, 4);
+            return true;
+        case 2:
+            if (payload.size() != 4) return false;
+            out.subcommand = 2;
+            out.building_id = read_be16(payload, 1);
+            out.card = static_cast<unsigned char>(payload[3]);
+            return true;
+        case 3:
+            if (payload.size() != 3) return false;
+            out.subcommand = 3;
+            out.building_id = read_be16(payload, 1);
+            return true;
+        case 4:
+            if (payload.size() != 2) return false;
+            out.subcommand = 4;
+            out.slot = static_cast<unsigned char>(payload[1]);
+            return true;
+        case 5:
+            if (payload.size() != 4) return false;
+            out.subcommand = 5;
+            out.building_id = read_be16(payload, 1);
+            out.branch = static_cast<unsigned char>(payload[3]);
+            return true;
+        default:
+            return false;
+    }
 }
 
 }  // namespace kingdom_fight::rts::hex::wire

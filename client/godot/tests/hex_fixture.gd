@@ -34,7 +34,15 @@ const RULES := {
 	"evolution_earned": 7,
 	"evolution_cost": 7,
 	"arrow_cost": 2,
+	"tower_cost": 2,
+	"barracks_cost": 4,
+	"core_hp": 45,
+	"structure_hp": 12,
+	"defense_damage": 2,
+	"defense_range": 3,
+	"hero_quota": 1,
 	"card_costs": {"40": 1, "41": 2},
+	"production_turns": {"40": 1, "41": 2, "45": 2, "48": 2, "50": 3, "53": 3},
 	"terrain_costs": [1, 0, 2, 1, 0, 0, 1, 2],
 }
 
@@ -258,6 +266,84 @@ static func base_snapshot(overrides := {}) -> Dictionary:
 
 static func snapshot_bytes(overrides := {}) -> PackedByteArray:
 	return JSON.stringify(base_snapshot(overrides)).to_utf8_buffer()
+
+
+## 新构筑快照：hand_details + 塔建筑字段 + effects + barracks_build/can_discard。
+static func expanded_snapshot(overrides := {}) -> Dictionary:
+	var data := base_snapshot()
+	data["players"][0]["resources"] = 5
+	data["hand"] = [40, 41, 300]
+	data["hand_details"] = [
+		{"id": 40, "name": "长矛兵团", "kind": "unit", "cost": 1,
+			"description": "部署一支长矛兵团", "damage": 4, "hp": 17, "ap": 4,
+			"range": 1, "form": 0, "requires_target": true,
+			"modifier": "近战生命 +2", "targets": [[5, 4], [4, 4]]},
+		{"id": 41, "name": "弓手兵团", "kind": "unit", "cost": 2,
+			"description": "部署一支弓手兵团", "damage": 4, "hp": 12, "ap": 4,
+			"range": 2, "form": 0, "requires_target": true,
+			"targets": [[5, 4]]},
+		{"id": 300, "name": "路边补给", "kind": "event", "cost": 0,
+			"description": "立即获得 2 资源，不进入牌堆", "damage": 0, "hp": 0,
+			"ap": 0, "range": 0, "form": 0, "requires_target": false,
+			"targets": []},
+	]
+	data["barracks_build"] = [[3, 3], [4, 3]]
+	data["can_discard"] = true
+	data["towers"] = [
+		{"id": 10, "owner": 0, "q": 7, "r": 6, "hp": 12, "max_hp": 12,
+			"ready": true, "range": 3, "kind": 0, "damage": 2,
+			"production": 500, "training": -1, "remaining": 0,
+			"production_choices": [{"id": 500, "name": "基础陷阱"}],
+			"evolution_choices": []},
+		{"id": 11, "owner": 1, "q": 17, "r": 6, "hp": 12, "max_hp": 12,
+			"ready": true, "range": 3, "kind": 0, "damage": 2,
+			"production": -1, "training": -1, "remaining": 0,
+			"production_choices": [], "evolution_choices": []},
+		{"id": 12, "owner": 0, "q": 3, "r": 3, "hp": 12, "max_hp": 12,
+			"ready": true, "range": 0, "kind": 5, "damage": 0,
+			"production": 40, "training": 41, "remaining": 0,
+			"production_choices": [{"id": 40, "name": "长矛兵团"},
+				{"id": 41, "name": "弓手兵团"}], "evolution_choices": []},
+		{"id": 13, "owner": 0, "q": 3, "r": 4, "hp": 12, "max_hp": 12,
+			"ready": true, "range": 0, "kind": 2, "damage": 0,
+			"production": -1, "training": -1, "remaining": 0,
+			"production_choices": [],
+			"evolution_choices": [{"id": 0, "name": "守卫枪阵", "cost": 3},
+				{"id": 1, "name": "突击枪阵", "cost": 3}]},
+		{"id": 14, "owner": 0, "q": 4, "r": 4, "hp": 12, "max_hp": 12,
+			"ready": false, "range": 0, "kind": 1, "damage": 0,
+			"production": -1, "training": -1, "remaining": 1,
+			"production_choices": [], "evolution_choices": []},
+	]
+	data["effects"] = {
+		"event_cells": [{"q": 6, "r": 4, "used": false},
+			{"q": 7, "r": 4, "used": true}],
+		"traps": [{"id": 1, "card": 500, "q": 3, "r": 4}],
+		"blocked": [[4, 5]],
+		"weather": true,
+		"log": ["P0 抵达事件格：d20=12 → 路边补给 +2 资源",
+			"P1 触发陷阱：d20=3 未损失行动点"],
+	}
+	for key in overrides:
+		data[key] = overrides[key]
+	return data
+
+
+static func expanded_snapshot_bytes(overrides := {}) -> PackedByteArray:
+	return JSON.stringify(expanded_snapshot(overrides)).to_utf8_buffer()
+
+
+## 有目标陷阱卡：用于验证 hand_details.targets 驱动点击落点。
+static func trap_snapshot(overrides := {}) -> Dictionary:
+	var data := expanded_snapshot()
+	data["hand"] = [40, 41, 510]
+	data["hand_details"][2] = {"id": 510, "name": "行为陷阱", "kind": "trap",
+		"cost": 1, "description": "敌方踏入时造成 2 伤害",
+		"damage": 2, "hp": 0, "ap": 0, "range": 0, "form": 0,
+		"requires_target": true, "targets": [[4, 4]]}
+	for key in overrides:
+		data[key] = overrides[key]
+	return data
 
 
 static func action_reply(command: int, result := 0, message := "") -> PackedByteArray:

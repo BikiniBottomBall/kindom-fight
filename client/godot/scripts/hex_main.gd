@@ -48,7 +48,8 @@ var start_sent := false
 var got_first_snapshot := false
 var selected_slot := -1
 var selected_unit_id := -1
-var build_mode := false
+var selected_building_id := -1
+var build_kind := -1
 var pending_command := false
 var last_ack: Dictionary = {}
 var last_ack_result := -1
@@ -89,8 +90,23 @@ var hint_label: Label
 var status_label: Label
 var toast_label: Label
 var build_button: Button
+var build_kind_buttons := {}
 var end_turn_button: Button
 var cancel_button: Button
+var discard_button: Button
+var log_toggle: Button
+var log_panel: Control
+var log_label: Label
+var building_panel: Control
+var building_title: Label
+var building_stats: Label
+var building_choices: Control
+var building_hint: Label
+var production_buttons := {}
+var evolution_buttons := {}
+var demolish_button: Button
+var alliance_label: Label
+var species_title_label: Label
 var mismatch_panel: Control
 var mismatch_detail: Label
 var result_panel: Control
@@ -236,6 +252,15 @@ func _on_disconnected() -> void:
 	pending_command = false
 	welcome_ok = false
 	start_sent = false
+	snapshot = {}
+	selected_slot = -1
+	selected_unit_id = -1
+	selected_building_id = -1
+	build_kind = -1
+	if building_panel != null:
+		building_panel.visible = false
+	if log_panel != null:
+		log_panel.visible = false
 	connection_label.text = "未连接 · 2.5 秒后重试"
 	status_label.text = "服务端未连接，正在重试"
 	if lobby_panel != null:
@@ -316,8 +341,8 @@ func _build_hud() -> void:
 	turn_banner.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	turn_panel.add_child(turn_banner)
 
-	# 右上：钱包 / 领地 / 手牌 / 箭塔上限。
-	var economy := _panel(hud_root, "Economy", Vector2(1138, 12), Vector2(448, 118))
+	# 右上：钱包 / 领地 / 手牌 / 箭塔上限 / 阵营被动。
+	var economy := _panel(hud_root, "Economy", Vector2(1138, 12), Vector2(448, 140))
 	resources_label = _make_label("资源 --", 23, Color("#9fe7ff"))
 	resources_label.position = Vector2(12, 4)
 	resources_label.size = Vector2(424, 32)
@@ -334,6 +359,11 @@ func _build_hud() -> void:
 	cap_label.position = Vector2(12, 86)
 	cap_label.size = Vector2(424, 22)
 	economy.add_child(cap_label)
+	alliance_label = _make_label("", 12, Color("#c9f0ff"))
+	alliance_label.position = Vector2(12, 110)
+	alliance_label.size = Vector2(424, 22)
+	alliance_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	economy.add_child(alliance_label)
 
 	# 底部中间：两物种、每物种二选一的紧凑进化树（不遮战场）。
 	var species_panel := _panel(hud_root, "Species", Vector2(690, TOOLBAR_TOP), Vector2(500, 196))
@@ -341,6 +371,7 @@ func _build_hud() -> void:
 	species_title.position = Vector2(8, 2)
 	species_title.size = Vector2(484, 18)
 	species_panel.add_child(species_title)
+	species_title_label = species_title
 	passive_label = _make_label("", 9, Color(0.75, 0.84, 0.98))
 	passive_label.position = Vector2(8, 20)
 	passive_label.size = Vector2(484, 16)
@@ -433,6 +464,7 @@ func _build_hud() -> void:
 		view.position = Vector2(slot * HAND_STEP, 0)
 		view.base_position = view.position
 		view.pressed.connect(_on_hand_pressed)
+		view.right_clicked.connect(_on_hand_right_clicked)
 		hand_panel.add_child(view)
 		hand_buttons.append(view)
 
@@ -453,65 +485,166 @@ func _build_hud() -> void:
 	toast_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	hud_root.add_child(toast_label)
 
-	build_button = Button.new()
-	build_button.text = "建造箭塔 · 2 资源"
-	build_button.position = Vector2(1214, TOOLBAR_TOP + 6)
-	build_button.size = Vector2(180, 46)
-	build_button.add_theme_font_size_override("font_size", 15)
-	build_button.toggle_mode = true
-	UIStyle.style_button(build_button)
-	build_button.pressed.connect(_on_build_pressed)
-	hud_root.add_child(build_button)
+	# 右下：五类塔 + 兵营重建、弃牌、结束回合、战报。
+	var build_order := [0, 1, 2, 3, 4, 5]
+	for index in build_order.size():
+		var kind := int(build_order[index])
+		var info := HexRules.tower_kind(kind)
+		var tile := Button.new()
+		tile.text = "%s · %d资源" % [str(info.name), int(info.cost)]
+		tile.position = Vector2(1214 + (index % 3) * 128, TOOLBAR_TOP + 6
+			+ (index / 3) * 34)
+		tile.size = Vector2(122, 30)
+		tile.add_theme_font_size_override("font_size", 11)
+		tile.toggle_mode = true
+		tile.tooltip_text = "%s · %d 资源 · %s" % [str(info.name), int(info.cost),
+			str(info.desc)]
+		UIStyle.style_button(tile)
+		tile.pressed.connect(_on_build_pressed.bind(kind))
+		hud_root.add_child(tile)
+		build_kind_buttons[kind] = tile
+		if kind == 0:
+			build_button = tile
 
 	end_turn_button = Button.new()
 	end_turn_button.text = "结束回合"
-	end_turn_button.position = Vector2(1402, TOOLBAR_TOP + 6)
-	end_turn_button.size = Vector2(182, 58)
-	end_turn_button.add_theme_font_size_override("font_size", 20)
+	end_turn_button.position = Vector2(1214, TOOLBAR_TOP + 74)
+	end_turn_button.size = Vector2(185, 34)
+	end_turn_button.add_theme_font_size_override("font_size", 15)
 	UIStyle.style_button(end_turn_button, true)
 	end_turn_button.pressed.connect(_on_end_turn_pressed)
 	hud_root.add_child(end_turn_button)
 
+	discard_button = Button.new()
+	discard_button.text = "弃牌"
+	discard_button.position = Vector2(1404, TOOLBAR_TOP + 74)
+	discard_button.size = Vector2(186, 34)
+	discard_button.add_theme_font_size_override("font_size", 13)
+	discard_button.tooltip_text = "本回合弃牌配额：选择一张手牌后弃掉并补牌"
+	UIStyle.style_button(discard_button)
+	discard_button.pressed.connect(_on_discard_pressed)
+	hud_root.add_child(discard_button)
+
 	cancel_button = Button.new()
-	cancel_button.text = "取消选择"
-	cancel_button.position = Vector2(1214, TOOLBAR_TOP + 58)
-	cancel_button.size = Vector2(180, 36)
-	cancel_button.add_theme_font_size_override("font_size", 14)
+	cancel_button.text = "取消"
+	cancel_button.position = Vector2(1214, TOOLBAR_TOP + 112)
+	cancel_button.size = Vector2(90, 34)
+	cancel_button.add_theme_font_size_override("font_size", 12)
 	UIStyle.style_button(cancel_button)
 	cancel_button.pressed.connect(_cancel_selection)
 	hud_root.add_child(cancel_button)
 
 	var fit_button := Button.new()
 	fit_button.text = "全图"
-	fit_button.position = Vector2(1214, TOOLBAR_TOP + 100)
-	fit_button.size = Vector2(56, 34)
-	fit_button.add_theme_font_size_override("font_size", 13)
+	fit_button.position = Vector2(1310, TOOLBAR_TOP + 112)
+	fit_button.size = Vector2(44, 34)
+	fit_button.add_theme_font_size_override("font_size", 11)
 	fit_button.tooltip_text = "缩放到整张六边形地图"
 	UIStyle.style_button(fit_button)
 	fit_button.pressed.connect(func() -> void: board.reset_view())
 	hud_root.add_child(fit_button)
 	var zoom_in := Button.new()
 	zoom_in.text = "＋"
-	zoom_in.position = Vector2(1276, TOOLBAR_TOP + 100)
-	zoom_in.size = Vector2(44, 34)
-	zoom_in.add_theme_font_size_override("font_size", 13)
+	zoom_in.position = Vector2(1358, TOOLBAR_TOP + 112)
+	zoom_in.size = Vector2(40, 34)
+	zoom_in.add_theme_font_size_override("font_size", 11)
 	UIStyle.style_button(zoom_in)
 	zoom_in.pressed.connect(func() -> void: board.zoom_by(1.22))
 	hud_root.add_child(zoom_in)
 	var zoom_out := Button.new()
 	zoom_out.text = "－"
-	zoom_out.position = Vector2(1324, TOOLBAR_TOP + 100)
-	zoom_out.size = Vector2(44, 34)
-	zoom_out.add_theme_font_size_override("font_size", 13)
+	zoom_out.position = Vector2(1402, TOOLBAR_TOP + 112)
+	zoom_out.size = Vector2(40, 34)
+	zoom_out.add_theme_font_size_override("font_size", 11)
 	UIStyle.style_button(zoom_out)
 	zoom_out.pressed.connect(func() -> void: board.zoom_by(0.82))
 	hud_root.add_child(zoom_out)
 
-	connection_label = _make_label("", 12, Color(0.55, 0.66, 0.82))
-	connection_label.position = Vector2(1380, TOOLBAR_TOP + 104)
-	connection_label.size = Vector2(204, 26)
+	connection_label = _make_label("", 10, Color(0.55, 0.66, 0.82))
+	connection_label.position = Vector2(1446, TOOLBAR_TOP + 114)
+	connection_label.size = Vector2(148, 30)
 	connection_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	hud_root.add_child(connection_label)
+
+	log_toggle = Button.new()
+	log_toggle.text = "战报"
+	log_toggle.position = Vector2(1214, TOOLBAR_TOP + 150)
+	log_toggle.size = Vector2(90, 32)
+	log_toggle.add_theme_font_size_override("font_size", 12)
+	log_toggle.tooltip_text = "查看最近的公开骰子/事件/战斗日志"
+	UIStyle.style_button(log_toggle)
+	log_toggle.pressed.connect(_toggle_log)
+	hud_root.add_child(log_toggle)
+	hint_label.position = Vector2(1214, TOOLBAR_TOP + 184)
+	hint_label.size = Vector2(380, 16)
+	hint_label.add_theme_font_size_override("font_size", 9)
+	status_label.position = Vector2(1308, TOOLBAR_TOP + 150)
+	status_label.size = Vector2(286, 30)
+	status_label.add_theme_font_size_override("font_size", 9)
+
+	# 建筑详情：点击己方塔/兵营后出现；生产、进化与拆除都走 145。
+	building_panel = _panel(hud_root, "Building", Vector2(1214, 176), Vector2(380, 392))
+	building_panel.mouse_filter = Control.MOUSE_FILTER_STOP
+	building_panel.visible = false
+	building_title = _make_label("", 15, Color("#ffe2a7"))
+	building_title.position = Vector2(12, 8)
+	building_title.size = Vector2(310, 24)
+	building_panel.add_child(building_title)
+	var building_close := Button.new()
+	building_close.text = "×"
+	building_close.position = Vector2(340, 6)
+	building_close.size = Vector2(28, 26)
+	building_close.add_theme_font_size_override("font_size", 14)
+	building_close.tooltip_text = "关闭建筑面板"
+	UIStyle.style_button(building_close)
+	building_close.pressed.connect(_cancel_selection)
+	building_panel.add_child(building_close)
+	building_stats = _make_label("", 11, Color(0.82, 0.9, 1.0))
+	building_stats.position = Vector2(12, 36)
+	building_stats.size = Vector2(356, 96)
+	building_stats.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	building_panel.add_child(building_stats)
+	building_choices = Control.new()
+	building_choices.name = "Choices"
+	building_choices.position = Vector2(12, 136)
+	building_choices.size = Vector2(356, 190)
+	building_choices.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	building_panel.add_child(building_choices)
+	building_hint = _make_label("", 9, Color(0.68, 0.78, 0.92))
+	building_hint.position = Vector2(12, 330)
+	building_hint.size = Vector2(356, 50)
+	building_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	building_panel.add_child(building_hint)
+
+	# 战报弹层：公开骰子/事件/战斗原文，按服务端顺序显示最近若干条。
+	log_panel = Control.new()
+	log_panel.name = "Log"
+	log_panel.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	log_panel.visible = false
+	log_panel.mouse_filter = Control.MOUSE_FILTER_STOP
+	add_child(log_panel)
+	var log_dim := ColorRect.new()
+	log_dim.color = Color(0.02, 0.03, 0.06, 0.72)
+	log_dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	log_panel.add_child(log_dim)
+	_panel(log_panel, "LogFrame", Vector2(430, 150), Vector2(740, 600))
+	var log_title := _make_label("战报 · 公开骰子 / 事件 / 战斗", 24, Color("#ffe2a7"))
+	log_title.position = Vector2(452, 166)
+	log_title.size = Vector2(696, 34)
+	log_panel.add_child(log_title)
+	log_label = _make_label("", 14, Color(0.86, 0.92, 1.0))
+	log_label.position = Vector2(452, 208)
+	log_label.size = Vector2(696, 470)
+	log_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	log_panel.add_child(log_label)
+	var log_close := Button.new()
+	log_close.text = "关闭"
+	log_close.position = Vector2(650, 684)
+	log_close.size = Vector2(300, 46)
+	log_close.add_theme_font_size_override("font_size", 17)
+	UIStyle.style_button(log_close)
+	log_close.pressed.connect(_toggle_log)
+	log_panel.add_child(log_close)
 
 
 # ---------------------------------------------------------------- 连接后的颜色大厅
@@ -543,11 +676,13 @@ func _build_lobby() -> void:
 	lobby_panel.add_child(hint)
 	for index in 4:
 		var button := Button.new()
-		button.text = "%s\n%s" % [HexRules.faction_name(index), HexRules.faction_cap(index)]
+		var passive := HexRules.passive_for_color(index)
+		button.text = "%s\n%s · %s" % [HexRules.faction_name(index),
+			HexRules.faction_cap(index), str(passive.label)]
 		button.position = Vector2(472 + (index % 2) * 330, 360 + (index / 2) * 78)
 		button.size = Vector2(318, 66)
 		button.toggle_mode = true
-		button.add_theme_font_size_override("font_size", 17)
+		button.add_theme_font_size_override("font_size", 15)
 		button.add_theme_color_override("font_color", HexRules.faction_color(index).lightened(0.3))
 		UIStyle.style_button(button)
 		button.pressed.connect(_on_lobby_color.bind(index))
@@ -575,8 +710,10 @@ func _on_lobby_color(index: int) -> void:
 	for i in lobby_color_buttons.size():
 		lobby_color_buttons[i].set_pressed_no_signal(i == color_choice)
 	if lobby_preview != null:
-		lobby_preview.text = "你选择 %s（%s）。四家能力完全相同；颜色只影响座位与视觉。" % [
-			HexRules.faction_name(color_choice), HexRules.faction_cap(color_choice)]
+		var passive := HexRules.passive_for_color(color_choice)
+		lobby_preview.text = "你选择 %s（%s）· 阵营被动：%s。颜色决定阵营被动与视觉。" % [
+			HexRules.faction_name(color_choice), HexRules.faction_cap(color_choice),
+			str(passive.label)]
 	if lobby_start != null:
 		lobby_start.text = "以%s进入战场" % HexRules.faction_name(color_choice)
 
@@ -770,6 +907,7 @@ func _on_snapshot(payload: PackedByteArray) -> void:
 	got_first_snapshot = true
 	_validate_selection()
 	board.selected_unit_id = selected_unit_id
+	board.selected_building_id = selected_building_id
 	board.set_snapshot(snapshot)
 	_refresh_hud()
 	_detect_result_and_audio(previous)
@@ -803,6 +941,7 @@ func _on_action_reply(payload: PackedByteArray) -> void:
 	if last_ack_result == 0:
 		match last_ack_command:
 			HexWire.C2S_DEPLOY: audio.play("place")
+			HexWire.C2S_STRUCTURE: audio.play("build_done")
 			HexWire.C2S_BUILD_ARROW: audio.play("build_done")
 			HexWire.C2S_EVOLVE: audio.play("upgrade")
 			HexWire.C2S_MOVE: audio.play("click", -10.0)
@@ -837,6 +976,11 @@ func _can_act() -> bool:
 		and int(snapshot.get("active", -1)) == my_player and not pending_command
 
 
+## 新快照带 hand_details 即启用构筑规则；旧夹具继续走旧卡表/旧进化文案。
+func _is_expanded() -> bool:
+	return not (snapshot.get("hand_details", []) as Array).is_empty()
+
+
 func _selected_unit() -> Dictionary:
 	if selected_unit_id < 0 or snapshot.is_empty():
 		return {}
@@ -860,13 +1004,31 @@ func _player(owner: int) -> Dictionary:
 func _validate_selection() -> void:
 	if selected_unit_id >= 0 and _selected_unit().is_empty():
 		selected_unit_id = -1
+	if selected_building_id >= 0:
+		var building := _find_tower(selected_building_id)
+		if building.is_empty() or int(building.get("owner", -1)) != my_player:
+			selected_building_id = -1
 	var hand: Array = snapshot.get("hand", [])
 	if selected_slot >= 0 and (selected_slot >= hand.size() or int(hand[selected_slot]) < 0):
 		selected_slot = -1
 	if int(snapshot.get("winner", -2)) != -2:
 		selected_slot = -1
 		selected_unit_id = -1
-		build_mode = false
+		selected_building_id = -1
+		build_kind = -1
+
+
+func _find_tower(building_id: int) -> Dictionary:
+	if building_id < 0 or snapshot.is_empty():
+		return {}
+	for tower in snapshot.get("towers", []):
+		if int(tower.id) == building_id:
+			return tower
+	return {}
+
+
+func _selected_building() -> Dictionary:
+	return _find_tower(selected_building_id)
 
 
 func _refresh_hud() -> void:
@@ -878,6 +1040,8 @@ func _refresh_hud() -> void:
 	_refresh_evolution()
 	_refresh_hand()
 	_refresh_unit_panel()
+	_refresh_building()
+	_refresh_log()
 	_refresh_actions()
 	_update_overlays()
 	_refresh_hover()
@@ -908,7 +1072,6 @@ func _refresh_players() -> void:
 		state_label.add_theme_color_override("font_color",
 			Color("#ffe2a7") if seat == my_player else Color(0.66, 0.75, 0.88))
 		row.dot.color = color if hp > 0 else Color("#55606c")
-
 
 func _refresh_turn() -> void:
 	var active := int(snapshot.get("active", -1))
@@ -959,6 +1122,9 @@ func _refresh_turn() -> void:
 	else:
 		turn_banner.text = "等待服务端推送行动席位"
 		turn_banner.add_theme_color_override("font_color", Color(0.72, 0.8, 0.92))
+	var effects: Dictionary = snapshot.get("effects", {})
+	if bool(effects.get("weather", false)):
+		turn_banner.text = "天气：远程射程 -1 · " + turn_banner.text
 
 
 func _refresh_economy() -> void:
@@ -970,8 +1136,12 @@ func _refresh_economy() -> void:
 			site_count += 1
 	var towers := 0
 	var constructing := 0
+	var barracks := 0
 	for tower in snapshot.get("towers", []):
 		if int(tower.owner) == my_player:
+			if int(tower.get("kind", 0)) == 5:
+				barracks += 1
+				continue
 			towers += 1
 			if not bool(tower.ready):
 				constructing += 1
@@ -980,15 +1150,55 @@ func _refresh_economy() -> void:
 		int(player.get("resources", 0)), int(player.get("earned", 0))]
 	resources_label.add_theme_color_override("font_color",
 		Color("#9fe7ff") if _can_act() else Color("#7f93a8"))
-	territory_label.text = "领地 %d · 资源点 %d/%d · 箭塔 %d" % [territory, site_count,
+	territory_label.text = "领地 %d · 资源点 %d/%d · 塔 %d" % [territory, site_count,
 		maxi(1, (map_data.get("sites", []) as Array).size()), towers]
-	deck_label.text = "手牌 %d/3 · 牌堆 %d · 固定牌组 6（长矛/弓手）" % [
-		hand.size(), int(snapshot.get("deck_count", 0))]
-	cap_label.text = "箭塔上限 %d（每块己方区域 1）· 施工 %d · 已完成 %d" % [
-		maxi(1, territory), constructing, towers - constructing]
+	deck_label.text = "手牌 %d/3 · 牌堆 %d · 待抽 %d · 初始牌组 6（长矛/弓手）" % [
+		hand.size(), int(snapshot.get("deck_count", 0)),
+		int(snapshot.get("pending_count", 0))]
+	cap_label.text = "塔位：每座己方资源点 1 · 塔 %d（施工 %d）· 家园兵营 %d" % [
+		towers, constructing, barracks]
+	var passive_text := HexRules.map_passive_text(map_data, my_player)
+	alliance_label.text = "%s · 阵营被动：%s" % [_seat_name(my_player), passive_text]
+	if int(player.get("hero_quota", 0)) >= 0 and player.has("hero_quota"):
+		alliance_label.text += " · 英雄配额 %d" % int(player.hero_quota)
+	alliance_label.add_theme_color_override("font_color", _seat_color(my_player).lightened(0.35))
+
+
+func _refresh_expanded_evolution() -> void:
+	var passive_text := HexRules.map_passive_text(map_data, my_player)
+	species_title_label.text = "兵团进化 · 通过己方进化塔选择分支"
+	passive_label.text = "阵营被动：%s · 已计入卡面" % passive_text
+	passive_label.add_theme_color_override("font_color", Color("#8ce3c4"))
+	evolution_label.text = "进化入口：选中己方「进化塔」→ 选择兵团分支"
+	evolution_label.add_theme_color_override("font_color", Color("#ffc46b"))
+	var player := _player(my_player)
+	for species in ["spear", "archer"]:
+		var header: Label = species_headers.get(species, null)
+		if header != null:
+			header.text = "%s · %s" % [HexRules.basic_name(
+				HexRules.CARD_SPEAR if species == "spear" else HexRules.CARD_ARCHER),
+				HexRules.form_name_for(player, species)]
+	for branch in HexRules.BRANCHES:
+		var id := int(branch.id)
+		var button: Button = branch_buttons[id]
+		button.visible = false
+		button.disabled = true
+		var desc: Label = branch_descs[id]
+		desc.visible = false
+		var reason: Label = branch_reasons[id]
+		reason.visible = false
 
 
 func _refresh_evolution() -> void:
+	if _is_expanded():
+		_refresh_expanded_evolution()
+		return
+	species_title_label.text = "兵团进化 · 每物种二选一 · 7 资源"
+	for branch in HexRules.BRANCHES:
+		var id := int(branch.id)
+		branch_buttons[id].visible = true
+		branch_descs[id].visible = false
+		branch_reasons[id].visible = true
 	var passive := HexRules.passive_state(snapshot, my_player, map_data)
 	var evolution := HexRules.evolution_state(snapshot, my_player, map_data)
 	passive_label.text = passive.label + ((" · " + str(passive.reason))
@@ -1042,13 +1252,16 @@ func _refresh_hand() -> void:
 			view.modulate = Color(0.5, 0.54, 0.6, 0.6)
 			view.tooltip_text = "空手牌槽"
 			continue
-		var info := HexRules.card_info(id, snapshot, my_player, map_data)
+		var info := HexRules.hand_card(snapshot, slot, map_data)
 		view.set_card(info)
 		view.set_selected(slot == selected_slot)
-		var cost := HexRules.card_cost(map_data, id)
+		var cost := int(info.get("resource_cost", 0))
 		var affordable := resources >= cost
 		view.modulate = Color.WHITE if (affordable and _can_act()) else Color(0.58, 0.62, 0.7)
-		view.tooltip_text = "%s · 部署花费 %d 资源 · 槽位固定" % [str(info.name), cost]
+		var target_hint := "需选目标" if bool(info.get("requires_target", true)) else "直接使用"
+		view.tooltip_text = "%s · %s · 花费 %d 资源 · %s · 槽 %d" % [
+			str(info.get("name", "?")), str(info.get("kind_label", "卡牌")), cost,
+			target_hint, slot + 1]
 	hand_info_label.text = "手牌 %d/3 · 牌堆 %d" % [hand.size(),
 		int(snapshot.get("deck_count", 0))]
 
@@ -1060,20 +1273,20 @@ func _refresh_unit_panel() -> void:
 		unit_stats.text = "点击己方兵团：绿色格移动，红色格攻击。\n绿格数字是移动成本；每支兵团有独立行动点。"
 		return
 	var owner := int(unit.owner)
-	var player := _player(owner)
-	var species := HexRules.species_for_card(int(unit.card))
-	var unit_name := HexRules.form_name_for(player, species)
+	var unit_name := HexRules.unit_name(int(unit.card), int(unit.form))
+	var branch := HexRules.branch_for_card_form(int(unit.card), int(unit.form))
+	var form_text := str(branch.name) if not branch.is_empty() else "基础"
 	var attack_cost := HexRules.attack_cost(map_data)
 	unit_title.text = "%s兵团 #%d%s" % [unit_name, int(unit.id),
 		"（你）" if owner == my_player else "（敌方）"]
 	unit_title.add_theme_color_override("font_color",
 		_my_color(owner) if owner == my_player else Color("#ff9c91"))
-	unit_stats.text = "生命 %d/%d · %s\n行动点 %d/%d · 攻击 -%d AP\n射程 %d · 伤害 %d · 形态 %s" % [
+	unit_stats.text = "生命 %d/%d · %s\n行动点 %d/%d · 攻击 -%d AP\n射程 %d · 伤害 %d%s · 形态 %s" % [
 		int(unit.hp), int(unit.max_hp),
 		"已就绪" if bool(unit.ready) else "未就绪",
 		int(unit.ap), int(unit.max_ap), attack_cost,
-		int(unit.range), int(unit.damage), HexRules.form_name(
-			int(unit.form)) if int(unit.form) > 0 else "基础"]
+		int(unit.range), int(unit.damage),
+		" · 连射 %d" % int(unit.shots) if int(unit.shots) > 1 else "", form_text]
 	if owner == my_player:
 		var actions := []
 		if (unit.moves as Array).size() > 0:
@@ -1110,18 +1323,156 @@ func _refresh_actions() -> void:
 		end_turn_button.text = "等待开始"
 	var resources := int(_player(my_player).get("resources", 0))
 	var build_cells: Array = snapshot.get("build", [])
-	var arrow_cost := HexRules.arrow_cost(map_data)
-	build_button.disabled = not can or resources < arrow_cost or build_cells.is_empty()
-	build_button.set_pressed_no_signal(build_mode)
-	build_button.text = "建造箭塔 · %d 资源" % arrow_cost
-	if can and resources < arrow_cost:
-		build_button.tooltip_text = "资源不足：箭塔需要 %d" % arrow_cost
-	elif can and build_cells.is_empty():
-		build_button.tooltip_text = "没有合法建造点（每块己方区域 1 座）"
-	else:
-		build_button.tooltip_text = "在绿色己方空地建造箭塔 · %d 资源 · 施工到下一次己方回合开始" % arrow_cost
-	cancel_button.disabled = selected_slot < 0 and selected_unit_id < 0 and not build_mode
+	var barracks_cells: Array = snapshot.get("barracks_build", [])
+	for kind in build_kind_buttons:
+		var info := HexRules.tower_kind(int(kind))
+		var cells: Array = barracks_cells if int(kind) == 5 else build_cells
+		var tile: Button = build_kind_buttons[kind]
+		var cost := HexRules.build_cost(map_data, int(kind))
+		tile.disabled = not can or resources < cost or cells.is_empty()
+		tile.set_pressed_no_signal(build_kind == int(kind))
+		tile.text = "%s · %d资源" % [str(info.name), cost]
+		if not can:
+			tile.tooltip_text = "现在不是你的行动回合"
+		elif resources < cost:
+			tile.tooltip_text = "资源不足：%s 需要 %d" % [str(info.name), cost]
+		elif cells.is_empty():
+			tile.tooltip_text = "没有合法%s位置" % str(info.name)
+		else:
+			tile.tooltip_text = "%s · %d 资源 · %s · 施工到下一次己方回合开始" % [
+				str(info.name), cost, str(info.desc)]
+	var can_discard := bool(snapshot.get("can_discard", false))
+	discard_button.disabled = not can or not can_discard
+	discard_button.tooltip_text = "本回合可弃一张牌并补牌" if can_discard \
+		else "本回合弃牌配额已用尽"
+	cancel_button.disabled = selected_slot < 0 and selected_unit_id < 0 \
+		and selected_building_id < 0 and build_kind < 0
 	rematch_button.disabled = int(snapshot.get("winner", -2)) == -2
+
+
+## 选中己方建筑：显示生命/攻击/施工剩余/生产与进化选择，并提供拆除。
+func _refresh_building() -> void:
+	if building_panel == null:
+		return
+	var tower := _selected_building()
+	if tower.is_empty() or int(tower.get("owner", -1)) != my_player:
+		building_panel.visible = false
+		_clear_choices()
+		return
+	building_panel.visible = true
+	for child in building_choices.get_children():
+		building_choices.remove_child(child)
+		child.queue_free()
+	production_buttons.clear()
+	evolution_buttons.clear()
+	demolish_button = null
+	var kind := int(tower.get("kind", 0))
+	var kind_name := HexRules.tower_kind_name(kind)
+	building_title.text = "%s #%d · 你的建筑" % [kind_name, int(tower.id)]
+	var lines := ["生命 %d/%d · 攻击 %d · 射程 %d" % [
+		int(tower.hp), int(tower.max_hp), int(tower.get("damage", 0)),
+		int(tower.range)]]
+	if bool(tower.get("ready", false)):
+		lines.append("已完成")
+	else:
+		lines.append("施工中 · 还需 %d 个己方回合开始" % maxi(0,
+			int(tower.get("remaining", 1))))
+	var production := int(tower.get("production", -1))
+	var training := int(tower.get("training", -1))
+	lines.append("循环生产：%s" % _choice_name(tower, production, "未选择"))
+	lines.append("当前训练：%s" % _choice_name(tower, training, "空闲"))
+	building_stats.text = "\n".join(lines)
+	var can := _can_act()
+	var y := 0.0
+	for choice in tower.get("production_choices", []):
+		var card_id := int(choice.id)
+		var button := Button.new()
+		button.text = "生产：%s%s" % [str(choice.name),
+			"  ✓" if production == card_id else ""]
+		button.position = Vector2(0, y)
+		button.size = Vector2(350, 27)
+		button.add_theme_font_size_override("font_size", 11)
+		button.disabled = not can or not bool(tower.get("ready", false))
+		button.tooltip_text = "设为该建筑的循环生产；切换会保留正在训练的工作"
+		UIStyle.style_button(button)
+		button.pressed.connect(_on_production_pressed.bind(card_id))
+		building_choices.add_child(button)
+		production_buttons[card_id] = button
+		y += 30.0
+	for choice in tower.get("evolution_choices", []):
+		var branch_id := int(choice.id)
+		var button := Button.new()
+		button.text = "进化：%s · %d 资源" % [str(choice.name), int(choice.cost)]
+		button.position = Vector2(0, y)
+		button.size = Vector2(350, 27)
+		button.add_theme_font_size_override("font_size", 11)
+		var resources := int(_player(my_player).get("resources", 0))
+		button.disabled = not can or resources < int(choice.cost) \
+			or not bool(tower.get("ready", false))
+		button.tooltip_text = "开始 %s 兵团永久进化" % str(choice.name)
+		UIStyle.style_button(button)
+		button.pressed.connect(_on_evolution_pressed.bind(branch_id))
+		building_choices.add_child(button)
+		evolution_buttons[branch_id] = button
+		y += 30.0
+	if y < 168.0:
+		demolish_button = Button.new()
+		var info := HexRules.tower_kind(kind)
+		demolish_button.text = "拆除 · 返还 %d 资源" % (
+			HexRules.build_cost(map_data, kind) >> 1)
+		demolish_button.position = Vector2(0, maxf(y, 150.0))
+		demolish_button.size = Vector2(350, 27)
+		demolish_button.add_theme_font_size_override("font_size", 11)
+		demolish_button.disabled = not can
+		demolish_button.tooltip_text = "拆除该非核心建筑，取消未完成工作"
+		UIStyle.style_button(demolish_button)
+		demolish_button.pressed.connect(_on_demolish_pressed)
+		building_choices.add_child(demolish_button)
+	building_hint.text = "生产免费，打出时才付卡费；切换生产会保留进行中的工作。只显示当前可用的合法选项。"
+
+
+func _choice_name(tower: Dictionary, card_id: int, fallback: String) -> String:
+	if card_id < 0:
+		return fallback
+	for choice in tower.get("production_choices", []):
+		if int(choice.id) == card_id:
+			return str(choice.name)
+	for choice in tower.get("evolution_choices", []):
+		if int(choice.id) == card_id:
+			return str(choice.name)
+	return HexRules.basic_name(card_id)
+
+
+func _clear_choices() -> void:
+	if building_choices == null:
+		return
+	for child in building_choices.get_children():
+		building_choices.remove_child(child)
+		child.queue_free()
+	production_buttons.clear()
+	evolution_buttons.clear()
+	demolish_button = null
+
+
+func _refresh_log() -> void:
+	if log_label == null:
+		return
+	var effects: Dictionary = snapshot.get("effects", {})
+	var lines := []
+	if bool(effects.get("weather", false)):
+		lines.append("天气：远程射程 -1，直到施放者下回合开始")
+	for line in effects.get("log", []):
+		lines.append(str(line))
+	if lines.is_empty():
+		log_label.text = "暂无公开战报。"
+		return
+	var start := maxi(0, lines.size() - 30)
+	log_label.text = "\n".join(lines.slice(start))
+
+
+func _toggle_log() -> void:
+	if log_panel != null:
+		log_panel.visible = not log_panel.visible
 
 
 func _refresh_hover() -> void:
@@ -1152,18 +1503,52 @@ func _refresh_hover() -> void:
 	var unit := _unit_at(cell)
 	if not unit.is_empty():
 		if HexRules.is_neutral_owner(int(unit.owner)):
-			parts.append("中立守军 · 生命 %d/%d · 兵种 %s" % [
-				int(unit.hp), int(unit.max_hp), HexRules.basic_name(int(unit.card))])
+			parts.append("中立守军 · %s · 生命 %d/%d · 攻 %d · 射 %d" % [
+				HexRules.unit_name(int(unit.card), int(unit.form)), int(unit.hp),
+				int(unit.max_hp), int(unit.damage), int(unit.range)])
 		else:
-			parts.append("%s兵团 · 生命 %d/%d · 独立行动点 %d/%d" % [
-				HexRules.faction_name(int(unit.owner)), int(unit.hp), int(unit.max_hp),
+			parts.append("%s兵团 · %s · 生命 %d/%d · 攻 %d · 射 %d · AP %d/%d" % [
+				HexRules.faction_name(int(unit.owner)),
+				HexRules.unit_name(int(unit.card), int(unit.form)), int(unit.hp),
+				int(unit.max_hp), int(unit.damage), int(unit.range),
 				int(unit.ap), int(unit.max_ap)])
 	for tower in snapshot.get("towers", []):
 		if int(tower.q) == cell.x and int(tower.r) == cell.y:
-			parts.append("箭塔%s · 生命 %d/%d · 射程 %d" % [
+			var kind := int(tower.get("kind", 0))
+			var caption := "%s%s · 生命 %d/%d · 攻击 %d · 射程 %d" % [
+				HexRules.tower_kind_name(kind),
 				"就绪" if bool(tower.ready) else "施工中",
-				int(tower.hp), int(tower.max_hp), int(tower.range)])
+				int(tower.hp), int(tower.max_hp), int(tower.get("damage", 0)),
+				int(tower.range)]
+			if not bool(tower.ready):
+				caption += " · 剩余 %d 回合" % maxi(0, int(tower.get("remaining", 0)))
+			parts.append(caption)
+			if int(tower.get("training", -1)) >= 0:
+				parts.append("训练中：%s" % _choice_name(tower, int(tower.training), ""))
+	var effects: Dictionary = snapshot.get("effects", {})
+	for event in effects.get("event_cells", []):
+		if int(event.q) == cell.x and int(event.r) == cell.y:
+			parts.append("事件格 · %s" % ("已触发" if bool(event.used) else "未触发"))
+	for blocked: Vector2i in effects.get("blocked", []):
+		if blocked == cell and _blocked_is_seal(cell):
+			parts.append("被法术封印 · 不可通行")
+	for trap in effects.get("traps", []):
+		if int(trap.q) == cell.x and int(trap.r) == cell.y:
+			parts.append("己方陷阱（对手不可见）")
 	hover_info.text = "\n".join(parts)
+
+
+func _blocked_is_seal(cell: Vector2i) -> bool:
+	if not HexRules.terrain_passable(map_data, cell.x, cell.y):
+		return false
+	if not _unit_at(cell).is_empty():
+		return false
+	if not _tower_at(cell).is_empty():
+		return false
+	for base in map_data.get("bases", []):
+		if int(base.q) == cell.x and int(base.r) == cell.y:
+			return false
+	return true
 
 
 func _site_caption(state: Dictionary) -> String:
@@ -1217,7 +1602,8 @@ func _detect_result_and_audio(previous: Dictionary) -> void:
 			audio.play("victory" if winner == my_player else "defeat")
 			selected_slot = -1
 			selected_unit_id = -1
-			build_mode = false
+			selected_building_id = -1
+			build_kind = -1
 		return
 	if _result_shown:
 		_result_shown = false
@@ -1236,6 +1622,7 @@ func _detect_result_and_audio(previous: Dictionary) -> void:
 func _update_overlays() -> void:
 	if board == null:
 		return
+	board.selected_building_id = selected_building_id
 	if snapshot.is_empty() or not _can_act():
 		board.selected_unit_id = -1
 		board.set_overlays({})
@@ -1253,17 +1640,39 @@ func _update_overlays() -> void:
 		data["move_costs"] = move_costs
 		data["targets"] = (unit.targets as Array).duplicate()
 		data["selected"] = [Vector2i(int(unit.q), int(unit.r))]
-	elif build_mode:
-		data["build"] = (snapshot.get("build", []) as Array).duplicate()
-		data["deploy"] = []
+	elif build_kind >= 0:
+		if build_kind == 5:
+			data["barracks"] = (snapshot.get("barracks_build", []) as Array).duplicate()
+		else:
+			data["build"] = (snapshot.get("build", []) as Array).duplicate()
 	elif selected_slot >= 0:
-		data["deploy"] = (snapshot.get("deploy", []) as Array).duplicate()
-		data["build"] = []
+		data["deploy"] = _card_targets(selected_slot)
 	else:
 		# 没有选择时也把合法部署/建造区域铺绿，玩家能直接看到可操作空地。
 		data["deploy"] = (snapshot.get("deploy", []) as Array).duplicate()
 		data["build"] = (snapshot.get("build", []) as Array).duplicate()
+		data["barracks"] = (snapshot.get("barracks_build", []) as Array).duplicate()
+	if selected_building_id >= 0:
+		var building := _selected_building()
+		if not building.is_empty():
+			data["selected_building"] = [
+				Vector2i(int(building.q), int(building.r))]
 	board.set_overlays(data)
+
+
+## 手牌详情 targets 是服务端给定的合法目标；旧快照回退到 deploy 列表。
+func _card_targets(slot: int) -> Array:
+	var details: Array = snapshot.get("hand_details", [])
+	if slot >= 0 and slot < details.size() and typeof(details[slot]) == TYPE_DICTIONARY:
+		return (details[slot].get("targets", []) as Array).duplicate()
+	return (snapshot.get("deploy", []) as Array).duplicate()
+
+
+func _card_requires_target(slot: int) -> bool:
+	var details: Array = snapshot.get("hand_details", [])
+	if slot >= 0 and slot < details.size() and typeof(details[slot]) == TYPE_DICTIONARY:
+		return bool(details[slot].get("requires_target", false))
+	return true
 
 
 # ---------------------------------------------------------------- 交互
@@ -1277,28 +1686,48 @@ func _on_hand_pressed(slot: int) -> void:
 	var hand: Array = snapshot.get("hand", [])
 	if slot < 0 or slot >= hand.size() or int(hand[slot]) < 0:
 		return
-	var id := int(hand[slot])
-	var cost := HexRules.card_cost(map_data, id)
+	var info := HexRules.hand_card(snapshot, slot, map_data)
+	var cost := int(info.get("resource_cost", 0))
 	var resources := int(_player(my_player).get("resources", 0))
 	audio.play("click", -10.0)
 	selected_unit_id = -1
-	build_mode = false
+	selected_building_id = -1
+	build_kind = -1
+	# 无目标即时卡：服务端契约规定打在自己核心格上，点击即使用。
+	if not _card_requires_target(slot):
+		if resources < cost:
+			_show_toast("%s 需要 %d 资源（当前 %d）" % [
+				str(info.get("name", "卡牌")), cost, resources])
+			return
+		var core := HexRules.core_cell(map_data, my_player)
+		if core.x < 0:
+			_show_toast("找不到己方核心格，未发送")
+			return
+		_send_deploy(slot, core)
+		hint_label.text = "已打出 %s（无目标）" % str(info.get("name", "卡牌"))
+		return
 	if selected_slot == slot:
 		selected_slot = -1
 		hint_label.text = ""
 	else:
 		selected_slot = slot
-		if resources < cost:
-			hint_label.text = "%s 需要 %d 资源（当前 %d）；仍可先查看绿色部署格" % [
-				HexRules.basic_name(id), cost, resources]
+		var targets := _card_targets(slot)
+		if targets.is_empty():
+			hint_label.text = "%s · 当前没有合法目标" % str(info.get("name", "卡牌"))
+		elif resources < cost:
+			hint_label.text = "%s 需要 %d 资源（当前 %d）；仍可先查看绿色目标格" % [
+				str(info.get("name", "卡牌")), cost, resources]
 		else:
-			hint_label.text = "点击绿色家园空格部署 %s · %d 资源" % [
-				HexRules.basic_name(id), cost]
+			hint_label.text = "点击绿色目标格使用 %s · %d 资源" % [
+				str(info.get("name", "卡牌")), cost]
 	_refresh_hud()
 
 
 func _on_branch_pressed(branch_id: int) -> void:
 	if snapshot.is_empty():
+		return
+	if _is_expanded():
+		_show_toast("兵团进化请在己方进化塔中选择分支")
 		return
 	if not _can_act():
 		_show_toast("现在不是你的行动回合，不能进化")
@@ -1314,22 +1743,25 @@ func _on_branch_pressed(branch_id: int) -> void:
 	_refresh_actions()
 
 
-func _on_build_pressed() -> void:
+func _on_build_pressed(kind: int = 0) -> void:
 	if snapshot.is_empty() or not _can_act():
-		build_button.set_pressed_no_signal(false)
+		_refresh_actions()
 		_show_toast("现在不是你的行动回合，操作已禁用")
 		return
-	if build_mode:
-		build_mode = false
-		build_button.set_pressed_no_signal(false)
+	if build_kind == kind:
+		build_kind = -1
 		hint_label.text = ""
 	else:
-		build_mode = true
+		build_kind = kind
 		selected_slot = -1
 		selected_unit_id = -1
-		build_button.set_pressed_no_signal(true)
-		hint_label.text = "点击绿色己方空地建箭塔 · %d 资源 · 施工到下一次己方回合开始" % \
-			HexRules.arrow_cost(map_data)
+		selected_building_id = -1
+		var info := HexRules.tower_kind(kind)
+		var cells: Array = snapshot.get("barracks_build", []) if kind == 5 \
+			else snapshot.get("build", [])
+		var cost := HexRules.build_cost(map_data, kind)
+		hint_label.text = "点击绿色格建造%s · %d 资源 · 施工到下一次己方回合开始%s" % [
+			str(info.name), cost, "" if not cells.is_empty() else "（当前没有合法位置）"]
 	_refresh_hud()
 
 
@@ -1341,7 +1773,8 @@ func _on_end_turn_pressed() -> void:
 	_send(HexWire.C2S_END_TURN, HexWire.end_turn())
 	selected_slot = -1
 	selected_unit_id = -1
-	build_mode = false
+	selected_building_id = -1
+	build_kind = -1
 	status_label.text = "已结束回合，等待服务端推进"
 	_refresh_actions()
 	_update_overlays()
@@ -1350,9 +1783,10 @@ func _on_end_turn_pressed() -> void:
 func _cancel_selection() -> void:
 	selected_slot = -1
 	selected_unit_id = -1
-	build_mode = false
-	if build_button != null:
-		build_button.set_pressed_no_signal(false)
+	selected_building_id = -1
+	build_kind = -1
+	for tile in build_kind_buttons.values():
+		tile.set_pressed_no_signal(false)
 	if hint_label != null:
 		hint_label.text = ""
 	if not snapshot.is_empty():
@@ -1397,17 +1831,20 @@ func _on_hex_clicked(q: int, r: int) -> void:
 			return
 		_show_toast("请选择绿色移动格或红色攻击目标")
 		return
-	if build_mode:
-		if _has_cell(snapshot.get("build", []), cell):
+	if build_kind >= 0:
+		var kind := build_kind
+		var cells: Array = snapshot.get("barracks_build", []) if kind == 5 \
+			else snapshot.get("build", [])
+		if _has_cell(cells, cell):
 			_send_build(cell)
 		else:
-			_show_toast("只能建在绿色己方区域空地；每块己方区域 1 座")
+			_show_toast("只能建在绿色%s格" % HexRules.tower_kind_name(kind))
 		return
 	if selected_slot >= 0:
-		if _has_cell(snapshot.get("deploy", []), cell):
+		if _has_cell(_card_targets(selected_slot), cell):
 			_send_deploy(selected_slot, cell)
 		else:
-			_show_toast("只能部署在绿色家园空格")
+			_show_toast("只能选择绿色目标格")
 		return
 	var unit_here := _unit_at(cell)
 	if not unit_here.is_empty():
@@ -1418,16 +1855,27 @@ func _on_hex_clicked(q: int, r: int) -> void:
 		else:
 			_show_toast("敌方兵团：选择己方兵团后查看红色攻击目标")
 		return
+	var building_here := _tower_at(cell)
+	if not building_here.is_empty():
+		if int(building_here.owner) == my_player:
+			_select_building(int(building_here.id))
+		else:
+			_show_toast("%s · 敌方%s，不可操作" % [
+				HexRules.faction_name(int(building_here.owner)),
+				HexRules.tower_kind_name(int(building_here.get("kind", 0)))])
+		return
 	if _has_cell(snapshot.get("deploy", []), cell):
-		_show_toast("先点一张手牌（或按 1-3），再点绿色格部署")
+		_show_toast("先点一张手牌（或按 1-3），再点绿色格打出卡牌")
 	elif _has_cell(snapshot.get("build", []), cell):
-		_show_toast("点「建造箭塔」后再点绿色格")
+		_show_toast("先选择一种塔（右下按钮），再点绿色格建造")
+	elif _has_cell(snapshot.get("barracks_build", []), cell):
+		_show_toast("点「兵营 4」后再点绿色家园格重建兵营")
 
 
 func _select_unit(unit_id: int) -> void:
 	selected_slot = -1
-	build_mode = false
-	build_button.set_pressed_no_signal(false)
+	selected_building_id = -1
+	build_kind = -1
 	var unit := {}
 	for item in snapshot.get("units", []):
 		if int(item.id) == unit_id:
@@ -1444,6 +1892,25 @@ func _select_unit(unit_id: int) -> void:
 	_refresh_hud()
 
 
+func _select_building(building_id: int) -> void:
+	selected_unit_id = -1
+	selected_slot = -1
+	build_kind = -1
+	selected_building_id = building_id
+	var building := _selected_building()
+	if not building.is_empty():
+		hint_label.text = "已选%s #%d · 可设置生产/进化，或拆除" % [
+			HexRules.tower_kind_name(int(building.get("kind", 0))), building_id]
+	_refresh_hud()
+
+
+func _tower_at(cell: Vector2i) -> Dictionary:
+	for tower in snapshot.get("towers", []):
+		if int(tower.q) == cell.x and int(tower.r) == cell.y:
+			return tower
+	return {}
+
+
 func _has_cell(cells: Array, cell: Vector2i) -> bool:
 	for item in cells:
 		if item == cell:
@@ -1455,15 +1922,17 @@ func _send_deploy(slot: int, cell: Vector2i) -> void:
 	var hand: Array = snapshot.get("hand", [])
 	if slot < 0 or slot >= hand.size() or int(hand[slot]) < 0:
 		return
-	var cost := HexRules.card_cost(map_data, int(hand[slot]))
+	var info := HexRules.hand_card(snapshot, slot, map_data)
+	var cost := int(info.get("resource_cost", 0))
 	var resources := int(_player(my_player).get("resources", 0))
 	if resources < cost:
-		_show_toast("资源不足：部署需要 %d，当前 %d" % [cost, resources])
+		_show_toast("资源不足：打出需要 %d，当前 %d" % [cost, resources])
 		return
 	pending_command = true
 	_send(HexWire.C2S_DEPLOY, HexWire.deploy(slot, cell.x, cell.y))
 	selected_slot = -1
-	status_label.text = "部署已发送：槽 %d → (%d,%d)" % [slot, cell.x, cell.y]
+	selected_building_id = -1
+	status_label.text = "已打出槽 %d → (%d,%d)" % [slot, cell.x, cell.y]
 	_refresh_actions()
 	_update_overlays()
 
@@ -1496,17 +1965,96 @@ func _send_attack(unit: Dictionary, cell: Vector2i) -> void:
 
 
 func _send_build(cell: Vector2i) -> void:
-	var arrow_cost := HexRules.arrow_cost(map_data)
-	if int(_player(my_player).get("resources", 0)) < arrow_cost:
-		_show_toast("资源不足：箭塔需要 %d" % arrow_cost)
+	var kind := build_kind if build_kind >= 0 else 0
+	var info := HexRules.tower_kind(kind)
+	var cells: Array = snapshot.get("barracks_build", []) if kind == 5 \
+		else snapshot.get("build", [])
+	if not _has_cell(cells, cell):
+		_show_toast("该格不是合法的%s位置" % str(info.name))
+		return
+	var cost := HexRules.build_cost(map_data, kind)
+	if int(_player(my_player).get("resources", 0)) < cost:
+		_show_toast("资源不足：%s 需要 %d" % [str(info.name), cost])
 		return
 	pending_command = true
-	_send(HexWire.C2S_BUILD_ARROW, HexWire.build_arrow(cell.x, cell.y))
-	build_mode = false
-	build_button.set_pressed_no_signal(false)
-	status_label.text = "建造已发送：箭塔 → (%d,%d)" % [cell.x, cell.y]
+	_send(HexWire.C2S_STRUCTURE, HexWire.structure_build(kind, cell.x, cell.y))
+	build_kind = -1
+	status_label.text = "建造已发送：%s → (%d,%d)" % [str(info.name), cell.x, cell.y]
 	_refresh_actions()
 	_update_overlays()
+
+
+func _on_production_pressed(card_id: int) -> void:
+	if snapshot.is_empty() or not _can_act():
+		_show_toast("现在不是你的行动回合")
+		return
+	var building := _selected_building()
+	if building.is_empty() or int(building.get("owner", -1)) != my_player:
+		_show_toast("请先选择己方建筑")
+		return
+	pending_command = true
+	_send(HexWire.C2S_STRUCTURE, HexWire.structure_production(
+		int(building.id), card_id))
+	status_label.text = "生产选择已发送：%s → 建筑 #%d" % [
+		_choice_name(building, card_id, str(card_id)), int(building.id)]
+	_refresh_actions()
+
+
+func _on_evolution_pressed(branch_id: int) -> void:
+	if snapshot.is_empty() or not _can_act():
+		_show_toast("现在不是你的行动回合")
+		return
+	var building := _selected_building()
+	if building.is_empty() or int(building.get("owner", -1)) != my_player:
+		_show_toast("请先选择己方进化塔")
+		return
+	pending_command = true
+	_send(HexWire.C2S_STRUCTURE, HexWire.structure_evolve(
+		int(building.id), branch_id))
+	status_label.text = "兵团进化已发送：建筑 #%d → 分支 %d" % [
+		int(building.id), branch_id]
+	_refresh_actions()
+
+
+func _on_demolish_pressed() -> void:
+	if snapshot.is_empty() or not _can_act():
+		_show_toast("现在不是你的行动回合")
+		return
+	var building := _selected_building()
+	if building.is_empty() or int(building.get("owner", -1)) != my_player:
+		_show_toast("请先选择己方建筑")
+		return
+	pending_command = true
+	_send(HexWire.C2S_STRUCTURE, HexWire.structure_demolish(int(building.id)))
+	selected_building_id = -1
+	status_label.text = "拆除已发送：建筑 #%d" % int(building.id)
+	_refresh_actions()
+	_update_overlays()
+
+
+func _on_discard_pressed() -> void:
+	if snapshot.is_empty() or not _can_act():
+		_show_toast("现在不是你的行动回合")
+		return
+	if not bool(snapshot.get("can_discard", false)):
+		_show_toast("本回合弃牌配额已用尽")
+		return
+	if selected_slot < 0:
+		_show_toast("先选择一张手牌再弃牌（也可右键手牌）")
+		return
+	pending_command = true
+	_send(HexWire.C2S_STRUCTURE, HexWire.structure_discard(selected_slot))
+	status_label.text = "弃牌已发送：手牌槽 %d" % (selected_slot + 1)
+	selected_slot = -1
+	_refresh_actions()
+	_update_overlays()
+
+
+func _on_hand_right_clicked(slot: int) -> void:
+	if snapshot.is_empty():
+		return
+	selected_slot = slot
+	_on_discard_pressed()
 
 
 func _on_rematch_pressed() -> void:
@@ -1515,7 +2063,12 @@ func _on_rematch_pressed() -> void:
 	snapshot = {}
 	selected_slot = -1
 	selected_unit_id = -1
-	build_mode = false
+	selected_building_id = -1
+	build_kind = -1
+	if building_panel != null:
+		building_panel.visible = false
+	if log_panel != null:
+		log_panel.visible = false
 	match_active = false
 	pending_command = false
 	status_label.text = "已请求再来一局，等待 Map / Snapshot…"
@@ -1537,6 +2090,15 @@ func _show_mismatch(reason: String) -> void:
 	match_active = false
 	pending_command = false
 	welcome_ok = false
+	snapshot = {}
+	selected_slot = -1
+	selected_unit_id = -1
+	selected_building_id = -1
+	build_kind = -1
+	if building_panel != null:
+		building_panel.visible = false
+	if log_panel != null:
+		log_panel.visible = false
 	_set_hud_visible(false)
 	result_panel.visible = false
 	mismatch_panel.visible = true
@@ -1569,6 +2131,10 @@ func _retry_after_mismatch() -> void:
 	map_data = {}
 	snapshot = {}
 	_result_shown = false
+	selected_slot = -1
+	selected_unit_id = -1
+	selected_building_id = -1
+	build_kind = -1
 	_set_hud_visible(false)
 	_connect_server()
 
@@ -1599,6 +2165,9 @@ func _unhandled_key_input(event: InputEvent) -> void:
 		get_viewport().set_input_as_handled()
 	elif key.keycode == KEY_B:
 		_on_build_pressed()
+		get_viewport().set_input_as_handled()
+	elif key.keycode == KEY_D:
+		_on_discard_pressed()
 		get_viewport().set_input_as_handled()
 	elif key.keycode == KEY_SPACE or key.keycode == KEY_ENTER:
 		_on_end_turn_pressed()

@@ -493,6 +493,58 @@ int main(int argc, char** argv) {
                         case RtsMsg::C2S_Deck:
                             send_error(client, "deck not required in hex match");
                             break;
+                        case RtsMsg::C2S_Discard: {  // 120 旧弃牌入口
+                            if (frame.payload.size() != 1) {
+                                reject_bad("bad discard");
+                                break;
+                            }
+                            const int slot = static_cast<unsigned char>(frame.payload[0]);
+                            const PlayResult result = session.match.discard(0, slot);
+                            send(RtsMsg::S2C_ActionAck,
+                                 hex::wire::encode_action_reply(
+                                     static_cast<std::uint16_t>(frame.cmd), result),
+                                 client);
+                            if (result == PlayResult::Ok) send_snapshot(session, client);
+                            break;
+                        }
+                        case RtsMsg::C2S_HexCommand: {  // 145 固定宽度子命令
+                            hex::wire::HexCommand command;
+                            if (!hex::wire::decode_hex_command(frame.payload, command)) {
+                                reject_bad("bad hex command");
+                                break;
+                            }
+                            PlayResult result = PlayResult::BadCommand;
+                            switch (command.subcommand) {
+                                case 1:
+                                    result = session.match.build(
+                                        0, command.kind,
+                                        hex::offset_to_axial(command.col, command.row));
+                                    break;
+                                case 2:
+                                    result = session.match.choose_production(
+                                        0, command.building_id, command.card);
+                                    break;
+                                case 3:
+                                    result = session.match.demolish(0, command.building_id);
+                                    break;
+                                case 4:
+                                    result = session.match.discard(0, command.slot);
+                                    break;
+                                case 5:
+                                    result = session.match.start_evolution(
+                                        0, command.building_id, command.branch);
+                                    break;
+                                default:
+                                    result = PlayResult::BadCommand;
+                                    break;
+                            }
+                            send(RtsMsg::S2C_ActionAck,
+                                 hex::wire::encode_action_reply(
+                                     static_cast<std::uint16_t>(frame.cmd), result),
+                                 client);
+                            if (result == PlayResult::Ok) send_snapshot(session, client);
+                            break;
+                        }
                         default:
                             send_error(client, "unsupported command in hex mode 3");
                             break;

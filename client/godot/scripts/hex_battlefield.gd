@@ -353,8 +353,16 @@ func _rebuild_pieces(snap: Dictionary) -> void:
 	for tower in snap.get("towers", []):
 		var ready := bool(tower.ready)
 		var tower_owner := int(tower.owner)
-		var model := _add_piece("tower", 1, _owner_index(alliances, tower_owner),
-			Vector2i(int(tower.q), int(tower.r)), 1.7, true, tower_owner)
+		var tower_kind := int(tower.get("kind", 0))
+		var tower_cell := Vector2i(int(tower.q), int(tower.r))
+		var model: MeshInstance3D
+		if tower_kind == 5:
+			# 家园/前线兵营用建筑模型；塔位也可以重建。
+			model = _add_piece("building", 0, _owner_index(alliances, tower_owner),
+				tower_cell, 1.5, true, tower_owner)
+		else:
+			model = _add_piece("tower", clampi(tower_kind, 0, 5),
+				_owner_index(alliances, tower_owner), tower_cell, 1.7, true, tower_owner)
 		if not ready:
 			model.scale = Vector3(1.0, 0.52, 1.0)
 	for unit in snap.get("units", []):
@@ -369,8 +377,9 @@ func _rebuild_pieces(snap: Dictionary) -> void:
 		else:
 			# 已部署兵团保留自己的养成形态：脚下一圈分支色，便于和卡面区分。
 			var form := int(unit.form)
-			if form > 0:
-				_add_form_disk(model, HexRules.branch_by_id(form))
+			var branch := HexRules.branch_for_card_form(int(unit.card), form)
+			if not branch.is_empty():
+				_add_form_disk(model, branch)
 		# 站点/塔/核心共用格心时把兵团抬高一点，避免模型互相穿模。
 		if _has_structure_at(Vector2i(int(unit.q), int(unit.r))):
 			model.position.y += 16.0

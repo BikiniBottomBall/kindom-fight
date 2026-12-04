@@ -61,6 +61,7 @@ enum class Msg : std::uint16_t {
     C2S_Move = 142,           // u16 squad_id, i16 col, i16 row
     C2S_Attack = 143,         // u16 squad_id, i16 col, i16 row
     S2C_ActionAck = 144,      // UTF-8 JSON {command,result,message}
+    C2S_HexCommand = 145,     // u8 subcommand + 固定宽度字段（见 hex_wire）
 };
 
 // ---- 基础读写 ------------------------------------------------------------

@@ -9,13 +9,12 @@ namespace kingdom_fight::rts::hex {
 namespace {
 
 constexpr int kCorePushRound = 9;
-constexpr int kStepBudget = 600;
+constexpr int kStepBudget = 800;
 
 [[nodiscard]] bool prioritizes_cores(const HexMatch& match) {
     return match.overtime() || match.round() >= kCorePushRound;
 }
 
-// 用开局先手改变距离相同时的比较方向，减少固定地图坐标带来的方向偏好。
 [[nodiscard]] bool offset_less(Axial a, Axial b, int orientation) {
     const auto oa = axial_to_offset(a);
     const auto ob = axial_to_offset(b);
@@ -23,10 +22,8 @@ constexpr int kStepBudget = 600;
     return (orientation & 1) ? oa[0] > ob[0] : oa[0] < ob[0];
 }
 
-[[nodiscard]] bool ranged_card(int card) { return card == kHexCardArcher; }
+[[nodiscard]] bool ranged_squad(const HexSquad& squad) { return squad.range > 1; }
 
-// 以目标格为源做一次加权最短路，得到每格到目标的真实路径代价。
-// 这样跨河行军会主动绕到桥/浅滩，而不是被直线距离卡在河岸。
 [[nodiscard]] std::vector<int> cost_to_goal(const HexMap& map, Axial goal) {
     std::vector<int> costs(static_cast<std::size_t>(map.cols * map.rows), INT_MAX);
     for (const HexReach& reach : hex_bfs(map, goal, 400, {})) {
@@ -50,10 +47,13 @@ void HexAi::reset(int seat, AiLevel level) {
     last_round_ = -1;
     last_seat_ = -1;
     deployed_ = 0;
+    casts_ = 0;
+    traps_played_ = 0;
+    events_played_ = 0;
     steps_this_turn_ = 0;
     built_ = false;
-    evolved_ = false;
-    pending_move_squad_ = 0;
+    researched_ = false;
+    discarded_ = false;
     attempted_.clear();
 }
 
@@ -66,24 +66,27 @@ int HexAi::deploy_limit() const {
     return 2;
 }
 
-bool HexAi::attempted(std::uint16_t id) const {
-    return std::find(attempted_.begin(), attempted_.end(), id) != attempted_.end();
+int HexAi::hand_slot_of(const HexMatch& match, int card) const {
+    const HexPlayer& self = match.player(seat_);
+    for (int slot = 0; slot < kHexHandSize; ++slot) {
+        if (self.hand[static_cast<std::size_t>(slot)] == card) return slot;
+    }
+    return -1;
 }
 
-void HexAi::mark_attempted(std::uint16_t id) {
-    if (!attempted(id)) attempted_.push_back(id);
+bool HexAi::hand_has(const HexMatch& match, int card) const {
+    return hand_slot_of(match, card) >= 0;
 }
 
-void HexAi::begin_turn_if_needed(const HexMatch& match) {
-    if (match.round() == last_round_ && match.active() == last_seat_) return;
-    last_round_ = match.round();
-    last_seat_ = match.active();
-    deployed_ = 0;
-    steps_this_turn_ = 0;
-    built_ = false;
-    evolved_ = false;
-    pending_move_squad_ = 0;
-    attempted_.clear();
+bool HexAi::already_in_fifo(const HexMatch& match, int card) const {
+    const HexPlayer& self = match.player(seat_);
+    for (const int hand : self.hand) {
+        if (hand == card) return true;
+    }
+    for (const HexCard& deck : self.deck) {
+        if (deck.id == card) return true;
+    }
+    return false;
 }
 
 Axial HexAi::nearest_enemy_core(const HexMatch& match, Axial from) const {
@@ -108,10 +111,7 @@ Axial HexAi::nearest_capture_site(const HexMatch& match, Axial from) const {
     int best_score = INT_MAX;
     for (const HexSite& site : match.sites()) {
         if (site.owner == seat_) continue;
-        const int distance = hex_distance(from, site.center);
-        // 距离是主项：优先拿近点，避免为了一个远处的空点横穿地图。
-        // 已开始的占领、无人防守、大点只做小幅加权。
-        int score = distance * 10;
+        int score = hex_distance(from, site.center) * 10;
         if (site.capturer == seat_) {
             score -= 40;
         } else if (match.guards_remaining(site.id) == 0) {
@@ -120,8 +120,8 @@ Axial HexAi::nearest_capture_site(const HexMatch& match, Axial from) const {
             score += 20;
         }
         if (site.size == SiteSize::Large) score -= 2;
-        const bool sooner = score == best_score &&
-            offset_less(site.center, best, match.order().front());
+        const bool sooner =
+            score == best_score && offset_less(site.center, best, match.order().front());
         if (score < best_score || sooner) {
             best_score = score;
             best = site.center;
@@ -130,23 +130,19 @@ Axial HexAi::nearest_capture_site(const HexMatch& match, Axial from) const {
     return best;
 }
 
+bool HexAi::in_site_region(const HexMatch& match, int site_id, Axial cell) const {
+    return hex_distance(cell, match.sites()[static_cast<std::size_t>(site_id)].center) <=
+           kHexSiteRadius;
+}
+
 Axial HexAi::objective_for(const HexMatch& match, const HexSquad& squad) const {
     if (prioritizes_cores(match)) {
         return nearest_enemy_core(match, match.player(seat_).core);
     }
-    const int owned = match.owned_site_count(seat_);
-    // 先拿两个点凑出进化领地，再继续扩到 5 个；中央大点价值更高，
-    // 但最近点优先，避免跨半张图的无目标长距离行军。
-    if (owned < 5) return nearest_capture_site(match, squad.pos);
-    return nearest_enemy_core(match, squad.pos);
-}
-
-bool HexAi::should_hold_capture(const HexMatch& match, const HexSquad& squad) const {
-    for (const HexSite& site : match.sites()) {
-        if (site.capturer != seat_ || site.owner == seat_) continue;
-        if (match.in_site_region(site.id, squad.pos)) return true;
+    if (match.owned_site_count(seat_) < 4) {
+        return nearest_capture_site(match, squad.pos);
     }
-    return false;
+    return nearest_enemy_core(match, squad.pos);
 }
 
 bool HexAi::hostile_near(const HexMatch& match, Axial cell, int radius) const {
@@ -167,30 +163,338 @@ bool HexAi::hostile_near(const HexMatch& match, Axial cell, int radius) const {
     return false;
 }
 
-bool HexAi::try_evolve(HexMatch& match) {
-    if (evolved_) return false;
-    const HexPlayer& self = match.player(seat_);
-    if (!self.evolution_unlocked) return false;
-    if (self.wallet < kHexEvolutionCost) return false;
-    int branch = -1;
-    if (self.spear_form == 0) {
-        branch = level_ == AiLevel::Easy ? 0 : 1;  // 守卫形态更稳
-    } else if (self.archer_form == 0) {
-        branch = level_ == AiLevel::Easy ? 2 : 3;  // 速射形态
+std::vector<int> HexAi::own_production_kinds(const HexMatch& match, int kind) const {
+    std::vector<int> out;
+    for (const HexTower& tower : match.towers()) {
+        if (tower.owner == seat_ && tower.kind == kind) out.push_back(tower.id);
     }
-    if (branch < 0) return false;
-    if (match.evolve(seat_, branch) != PlayResult::Ok) return false;
-    evolved_ = true;
+    return out;
+}
+
+void HexAi::select_production(HexMatch& match) {
+    std::vector<HexTower> snapshot = match.towers();
+    for (const HexTower& tower : snapshot) {
+        if (tower.owner != seat_ || !tower.ready || tower.production >= 0) continue;
+        int card = -1;
+        switch (static_cast<HexBuildKind>(tower.kind)) {
+            case HexBuildKind::Barracks:
+                card = !already_in_fifo(match, kHexCardSpear) ? kHexCardSpear
+                       : !already_in_fifo(match, kHexCardArcher) ? kHexCardArcher
+                                                                 : kHexCardSpear;
+                break;
+            case HexBuildKind::Defense:
+                card = !already_in_fifo(match, kHexCardTrapGeo) ? kHexCardTrapGeo
+                       : !already_in_fifo(match, kHexCardTrapBehavior)
+                           ? kHexCardTrapBehavior
+                           : !already_in_fifo(match, kHexCardTrapJudgment)
+                                 ? kHexCardTrapJudgment
+                                 : kHexCardTrapGeo;
+                break;
+            case HexBuildKind::Magic:
+                card = !already_in_fifo(match, kHexCardBlast) ? kHexCardBlast
+                       : !already_in_fifo(match, kHexCardSeal) ? kHexCardSeal
+                                                               : kHexCardWeather;
+                break;
+            case HexBuildKind::Hero: {
+                const std::vector<int> choices = match.production_choices_for(tower.kind, seat_);
+                if (!choices.empty()) card = choices.front();
+                break;
+            }
+            default:
+                break;
+        }
+        if (card < 0) continue;
+        (void)match.choose_production(seat_, tower.id, card);
+    }
+}
+
+void HexAi::begin_turn_if_needed(HexMatch& match) {
+    if (match.active() != seat_) return;
+    if (match.round() == last_round_ && match.active() == last_seat_) return;
+    last_round_ = match.round();
+    last_seat_ = match.active();
+    deployed_ = 0;
+    casts_ = 0;
+    traps_played_ = 0;
+    events_played_ = 0;
+    steps_this_turn_ = 0;
+    built_ = false;
+    researched_ = false;
+    discarded_ = false;
+    attempted_.clear();
+    select_production(match);
+}
+
+bool HexAi::try_play_event(HexMatch& match) {
+    if (events_played_ >= 2) return false;
+    const int supply = hand_slot_of(match, kHexCardSupply);
+    if (supply >= 0) {
+        if (match.play_card(seat_, supply, match.player(seat_).core) != PlayResult::Ok) {
+            return false;
+        }
+        ++events_played_;
+        return true;
+    }
+    for (const int card : {kHexCardFieldRepair, kHexCardMarch}) {
+        const int slot = hand_slot_of(match, card);
+        if (slot < 0) continue;
+        int best = -1;
+        int best_ap = INT_MAX;
+        for (std::size_t i = 0; i < match.squads().size(); ++i) {
+            const HexSquad& squad = match.squads()[i];
+            if (squad.owner != seat_ || squad.hp <= 0) continue;
+            if (squad.ap < best_ap ||
+                (squad.ap == best_ap &&
+                 (best < 0 || squad.id < match.squads()[static_cast<std::size_t>(best)].id))) {
+                best = static_cast<int>(i);
+                best_ap = squad.ap;
+            }
+        }
+        if (best < 0) continue;
+        const Axial cell = match.squads()[static_cast<std::size_t>(best)].pos;
+        if (match.play_card(seat_, slot, cell) != PlayResult::Ok) return false;
+        ++events_played_;
+        return true;
+    }
+    return false;
+}
+
+bool HexAi::try_cast_spell(HexMatch& match) {
+    if (casts_ >= 2) return false;
+    if (match.player(seat_).wallet < 2) return false;
+
+    const int blast = hand_slot_of(match, kHexCardBlast);
+    if (blast >= 0) {
+        Axial best{};
+        int best_score = 0;
+        for (const HexSquad& enemy : match.squads()) {
+            if (enemy.hp <= 0 || enemy.owner == seat_) continue;
+            const Axial center = enemy.pos;
+            int score = 0;
+            for (const HexSquad& squad : match.squads()) {
+                if (squad.hp <= 0) continue;
+                if (hex_distance(squad.pos, center) > 1) continue;
+                score += squad.owner == seat_ ? -4 : 4;
+                if (squad.owner < 0) score += 1;  // 清守军也算收益
+            }
+            if (score > best_score ||
+                (score == best_score && offset_less(center, best, match.order().front()))) {
+                best_score = score;
+                best = center;
+            }
+        }
+        if (best_score >= 4 &&
+            match.play_card(seat_, blast, best) == PlayResult::Ok) {
+            ++casts_;
+            return true;
+        }
+    }
+
+    const int weather = hand_slot_of(match, kHexCardWeather);
+    if (weather >= 0 && match.weather_owner() != seat_) {
+        bool enemy_ranged = false;
+        for (const HexSquad& squad : match.squads()) {
+            if (squad.owner != seat_ && squad.hp > 0 && squad.range > 1) enemy_ranged = true;
+        }
+        if (enemy_ranged &&
+            match.play_card(seat_, weather, match.player(seat_).core) == PlayResult::Ok) {
+            ++casts_;
+            return true;
+        }
+    }
+
+    const int seal = hand_slot_of(match, kHexCardSeal);
+    if (seal >= 0) {
+        Axial best{};
+        int best_distance = INT_MAX;
+        bool found = false;
+        for (const HexSquad& enemy : match.squads()) {
+            if (enemy.owner == seat_ || enemy.hp <= 0) continue;
+            for (const Axial neighbor : hex_neighbors(enemy.pos)) {
+                if (match.cell_occupied(neighbor)) continue;
+                if (!match.map().passable(neighbor)) continue;
+                const int distance = hex_distance(neighbor, match.player(seat_).core);
+                if (!found || distance < best_distance ||
+                    (distance == best_distance &&
+                     offset_less(neighbor, best, match.order().front()))) {
+                    found = true;
+                    best_distance = distance;
+                    best = neighbor;
+                }
+            }
+        }
+        if (found && match.play_card(seat_, seal, best) == PlayResult::Ok) {
+            ++casts_;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool HexAi::try_play_trap(HexMatch& match) {
+    if (traps_played_ >= 1) return false;
+    if (match.player(seat_).wallet < 1) return false;
+    const int trap = [&]() {
+        for (const int card : {kHexCardTrapGeo, kHexCardTrapBehavior, kHexCardTrapJudgment}) {
+            const int slot = hand_slot_of(match, card);
+            if (slot >= 0) return slot;
+        }
+        return -1;
+    }();
+    if (trap < 0) return false;
+    const std::vector<Axial> targets = match.play_targets(seat_, trap);
+    if (targets.empty()) return false;
+    Axial best = targets.front();
+    int best_distance = INT_MAX;
+    for (const Axial cell : targets) {
+        const int distance = hex_distance(cell, match.player(seat_).core);
+        if (distance < best_distance ||
+            (distance == best_distance &&
+             offset_less(cell, best, match.order().front()))) {
+            best_distance = distance;
+            best = cell;
+        }
+    }
+    if (match.play_card(seat_, trap, best) != PlayResult::Ok) return false;
+    ++traps_played_;
     return true;
 }
 
-int HexAi::attack_priority(const HexMatch& match, const HexSquad& squad, Axial target) const {
+bool HexAi::try_deploy(HexMatch& match) {
+    if (deployed_ >= deploy_limit()) return false;
+    const HexPlayer& self = match.player(seat_);
+    int own_squads = 0;
+    for (const HexSquad& squad : match.squads()) {
+        if (squad.owner == seat_ && squad.hp > 0) ++own_squads;
+    }
+    const int army_cap = std::min(14, 6 + 2 * match.owned_site_count(seat_));
+    if (own_squads >= army_cap) return false;
+    const std::vector<Axial> cells = match.deploy_cells(seat_);
+    if (cells.empty()) return false;
+
+    int slot = -1;
+    int best_cost = INT_MAX;
+    for (int index = 0; index < kHexHandSize; ++index) {
+        const HexCard& card = match.hand_card(seat_, index);
+        if (!card.valid()) continue;
+        const HexCardInfo* info = hex_card_info(card.id);
+        if (info == nullptr) continue;
+        if (info->kind != HexCardKind::Unit && info->kind != HexCardKind::Hero) continue;
+        if (self.wallet < card.cost) continue;
+        if (card.cost < best_cost) {
+            best_cost = card.cost;
+            slot = index;
+        }
+    }
+    if (slot < 0) return false;
+
+    const Axial objective = self.core;
+    const Axial goal = match.owned_site_count(seat_) < 2
+                           ? nearest_capture_site(match, objective)
+                           : nearest_enemy_core(match, objective);
+    Axial best = cells.front();
+    int best_distance = hex_distance(best, goal);
+    for (const Axial cell : cells) {
+        const int distance = hex_distance(cell, goal);
+        if (distance < best_distance ||
+            (distance == best_distance &&
+             offset_less(cell, best, match.order().front()))) {
+            best_distance = distance;
+            best = cell;
+        }
+    }
+    if (match.play_card(seat_, slot, best) != PlayResult::Ok) return false;
+    ++deployed_;
+    return true;
+}
+
+bool HexAi::try_research(HexMatch& match) {
+    if (researched_) return false;
+    const HexPlayer& self = match.player(seat_);
+    if (self.wallet < kHexEvolutionCost) return false;
+    for (const HexTower& tower : match.towers()) {
+        if (tower.owner != seat_) continue;
+        if (tower.kind != static_cast<int>(HexBuildKind::Evolution)) continue;
+        if (!tower.ready || tower.research_branch >= 0) continue;
+        const std::vector<int> branches = match.available_evolution_branches(seat_);
+        if (branches.empty()) return false;
+        int branch = branches.front();
+        if (self.spear_form == 0) {
+            branch = level_ == AiLevel::Easy ? 0 : 1;
+        } else if (self.archer_form == 0) {
+            branch = level_ == AiLevel::Easy ? 2 : 3;
+        }
+        if (std::find(branches.begin(), branches.end(), branch) == branches.end()) {
+            branch = branches.front();
+        }
+        if (match.start_evolution(seat_, tower.id, branch) == PlayResult::Ok) {
+            researched_ = true;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool HexAi::try_build(HexMatch& match) {
+    if (built_) return false;
+    const HexPlayer& self = match.player(seat_);
+
+    // 兵营被拆后优先重建（家园唯一兵营）。
+    bool has_barracks = false;
+    for (const HexTower& tower : match.towers()) {
+        if (tower.owner == seat_ &&
+            tower.kind == static_cast<int>(HexBuildKind::Barracks)) {
+            has_barracks = true;
+        }
+    }
+    if (!has_barracks) {
+        if (self.wallet < kHexBarracksCost) return false;
+        const std::vector<Axial> cells =
+            match.build_cells(seat_, static_cast<int>(HexBuildKind::Barracks));
+        if (cells.empty()) return false;
+        if (match.build(seat_, static_cast<int>(HexBuildKind::Barracks), cells.front()) !=
+            PlayResult::Ok) {
+            return false;
+        }
+        built_ = true;
+        return true;
+    }
+
+    if (self.wallet < kHexTowerCost) return false;
+    const auto tower_count = [&](HexBuildKind kind) {
+        int count = 0;
+        for (const HexTower& tower : match.towers()) {
+            if (tower.owner == seat_ && tower.kind == static_cast<int>(kind)) ++count;
+        }
+        return count;
+    };
+    std::vector<HexBuildKind> order;
+    if (tower_count(HexBuildKind::Resource) == 0) order.push_back(HexBuildKind::Resource);
+    if (tower_count(HexBuildKind::Defense) == 0) order.push_back(HexBuildKind::Defense);
+    if (tower_count(HexBuildKind::Magic) == 0) order.push_back(HexBuildKind::Magic);
+    if (tower_count(HexBuildKind::Hero) == 0) order.push_back(HexBuildKind::Hero);
+    if (tower_count(HexBuildKind::Evolution) == 0) order.push_back(HexBuildKind::Evolution);
+    if (order.empty()) order.push_back(HexBuildKind::Defense);
+    for (const HexBuildKind kind : order) {
+        const std::vector<Axial> cells =
+            match.build_cells(seat_, static_cast<int>(kind));
+        if (cells.empty()) continue;
+        if (match.build(seat_, static_cast<int>(kind), cells.front()) == PlayResult::Ok) {
+            built_ = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+int HexAi::attack_rank(const HexMatch& match, const HexSquad& squad, Axial target) const {
     (void)squad;
     for (const HexSquad& other : match.squads()) {
         if (other.hp <= 0 || other.pos != target) continue;
         if (other.owner == seat_) return 99;
-        if (other.owner == -1) return 2;  // 先清守军才能占点
-        return 1;
+        if (other.owner == -1) return 1;
+        return 0;
     }
     for (const HexTower& tower : match.towers()) {
         if (tower.hp <= 0 || tower.pos != target) continue;
@@ -223,7 +527,7 @@ bool HexAi::try_attack(HexMatch& match) {
         int best_rank = 99;
         int best_value = INT_MAX;
         for (const Axial cell : targets) {
-            const int rank = attack_priority(match, *squad, cell);
+            const int rank = attack_rank(match, *squad, cell);
             int value = 0;
             for (const HexSquad& other : match.squads()) {
                 if (other.hp > 0 && other.pos == cell) value = other.hp;
@@ -235,124 +539,29 @@ bool HexAi::try_attack(HexMatch& match) {
             }
         }
         if (best_rank >= 99) continue;
-        if (match.attack(seat_, id, best) == PlayResult::Ok) {
-            // 攻击只花 1 AP，剩余行动力在下一步继续用于靠近目标。
-            if (match.squad_by_id(seat_, id) != nullptr &&
-                match.squad_by_id(seat_, id)->ap > 0) {
-                pending_move_squad_ = id;
-            }
-            return true;
-        }
+        if (match.attack(seat_, id, best) == PlayResult::Ok) return true;
     }
     return false;
 }
 
-bool HexAi::finish_post_attack_move(HexMatch& match) {
-    if (pending_move_squad_ == 0) return false;
-    const std::uint16_t id = pending_move_squad_;
-    pending_move_squad_ = 0;
-    const HexSquad* squad = match.squad_by_id(seat_, id);
-    if (squad == nullptr || !squad->ready || squad->ap <= 0) return false;
-    const Axial objective = objective_for(match, *squad);
-    return move_toward_objective(match, *squad, objective, true);
-}
-
-bool HexAi::try_deploy(HexMatch& match) {
-    if (deployed_ >= deploy_limit()) return false;
-    const HexPlayer& self = match.player(seat_);
-    if (self.wallet < kHexSpearCost) return false;
-    int own_squads = 0;
-    for (const HexSquad& squad : match.squads()) {
-        if (squad.owner == seat_ && squad.hp > 0) ++own_squads;
-    }
-    // 防守规模：每占一个点加 2 个编制，基础 4；最多 12，避免挤满通路。
-    const int army_cap = std::min(14, 6 + 2 * match.owned_site_count(seat_));
-    if (own_squads >= army_cap) return false;
-    const std::vector<Axial> cells = match.deploy_cells(seat_);
-    if (cells.empty()) return false;
-
-    // 手里有弓兵且钱包允许时优先出弓：能越河/隔林清守军，少挨守军反击。
-    const bool prefer_archer = self.wallet >= kHexArcherCost + 2;
-    const int preferred = prefer_archer ? kHexCardArcher : kHexCardSpear;
-    const int secondary = preferred == kHexCardSpear ? kHexCardArcher : kHexCardSpear;
-    int slot = -1;
-    for (const int card : {preferred, secondary}) {
-        if (self.wallet < hex_card_cost(card)) continue;
-        for (int index = 0; index < kHexHandSize; ++index) {
-            if (self.hand[static_cast<std::size_t>(index)] == card) {
-                slot = index;
-                break;
-            }
-        }
-        if (slot >= 0) break;
-    }
-    if (slot < 0) return false;
-
-    const Axial objective = self.core;
-    Axial goal = match.owned_site_count(seat_) < 2
-                     ? nearest_capture_site(match, objective)
-                     : nearest_enemy_core(match, objective);
-    Axial best = cells.front();
-    int best_distance = hex_distance(best, goal);
-    for (const Axial cell : cells) {
-        const int distance = hex_distance(cell, goal);
-        if (distance < best_distance ||
-            (distance == best_distance && offset_less(cell, best, match.order().front()))) {
-            best_distance = distance;
-            best = cell;
-        }
-    }
-    if (match.deploy(seat_, slot, best) != PlayResult::Ok) return false;
-    ++deployed_;
-    return true;
-}
-
-bool HexAi::try_build(HexMatch& match) {
-    if (built_) return false;
-    const HexPlayer& self = match.player(seat_);
-    const int min_wallet = level_ == AiLevel::Easy ? 6
-                           : level_ == AiLevel::Hard ? 4
-                                                     : 5;
-    if (self.wallet < min_wallet) return false;
-    // 正在攒进化钱时不修塔。
-    if (self.evolution_unlocked && self.wallet < kHexEvolutionCost + kHexArrowCost &&
-        (self.spear_form == 0 || self.archer_form == 0)) {
-        return false;
-    }
-    const std::vector<Axial> cells = match.build_cells(seat_);
-    if (cells.empty()) return false;
-
-    const Axial objective = nearest_enemy_core(match, self.core);
-    Axial best = cells.front();
-    int best_distance = hex_distance(best, objective);
-    for (const Axial cell : cells) {
-        const int distance = hex_distance(cell, objective);
-        if (distance < best_distance ||
-            (distance == best_distance && offset_less(cell, best, match.order().front()))) {
-            best_distance = distance;
-            best = cell;
-        }
-    }
-    if (match.build_arrow(seat_, best) != PlayResult::Ok) return false;
-    built_ = true;
-    return true;
-}
-
-bool HexAi::move_toward_objective(HexMatch& match, const HexSquad& squad, Axial objective,
-                                  bool reserve_for_attack) {
+bool HexAi::move_toward(HexMatch& match, const HexSquad& squad, Axial objective) {
     const std::vector<MoveOption> options = match.moves_for(squad);
     if (options.empty() || squad.ap <= 0) return false;
 
     const int objective_site = match.site_index_at(objective);
     const bool site_goal = objective_site >= 0;
+    const bool site_guarded =
+        site_goal && match.guards_remaining(objective_site) > 0;
     const auto reaches_goal = [&](Axial cell) {
         if (site_goal) {
+            if (ranged_squad(squad) && site_guarded) {
+                return hex_distance(cell, objective) <= squad.range;
+            }
             return hex_distance(cell, objective) <= kHexSiteRadius;
         }
         const int distance = hex_distance(cell, objective);
-        if (ranged_card(squad.card)) {
-            return distance <=
-                       hex_effective_range(match.map(), cell, objective, squad.range) &&
+        if (ranged_squad(squad)) {
+            return distance <= hex_effective_range(match.map(), cell, objective, squad.range) &&
                    hex_has_clear_shot(match.map(), cell, objective);
         }
         return distance <= 1;
@@ -361,15 +570,10 @@ bool HexAi::move_toward_objective(HexMatch& match, const HexSquad& squad, Axial 
 
     const std::vector<int> costs = cost_to_goal(match.map(), objective);
     const int current_cost = cost_at(costs, match.map(), squad.pos);
-
-    // 接敌时保留 1 AP：优先选花掉 AP-1 以内仍能接近目标的位置；
-    // 只有在没有任何可保留方案时才允许把 AP 花光。
     const bool nearby_hostile = hostile_near(match, squad.pos, 5);
-    const bool must_reserve = reserve_for_attack && nearby_hostile;
 
     MoveOption best{};
     bool found = false;
-    bool found_reserving = false;
     int best_goal_cost = INT_MAX;
     int best_cost = -1;
     for (const MoveOption& option : options) {
@@ -380,19 +584,15 @@ bool HexAi::move_toward_objective(HexMatch& match, const HexSquad& squad, Axial 
         if (!closer && !goal) continue;
         const int remaining = squad.ap - option.cost;
         const bool dangerous = goal || hostile_near(match, option.cell, 2);
-        const bool keeps_ap = remaining >= kHexAttackCost;
-        const bool reserve_ok = !must_reserve || !dangerous || keeps_ap;
-        if (found && !reserve_ok && found_reserving) continue;
-        const bool better = !found ||
-            (reserve_ok && !found_reserving) ||
-            (reserve_ok == found_reserving &&
-             (goal_cost < best_goal_cost ||
-              (goal_cost == best_goal_cost && option.cost > best_cost) ||
-              (goal_cost == best_goal_cost && option.cost == best_cost &&
-               offset_less(option.cell, best.cell, match.order().front()))));
+        if (nearby_hostile && dangerous && remaining < kHexAttackCost) continue;
+        const bool better =
+            !found ||
+            (goal_cost < best_goal_cost ||
+             (goal_cost == best_goal_cost && option.cost > best_cost) ||
+             (goal_cost == best_goal_cost && option.cost == best_cost &&
+              offset_less(option.cell, best.cell, match.order().front())));
         if (!better) continue;
         found = true;
-        found_reserving = reserve_ok;
         best = option;
         best_goal_cost = goal_cost;
         best_cost = option.cost;
@@ -410,21 +610,54 @@ bool HexAi::try_move(HexMatch& match) {
     }
     std::sort(ids.begin(), ids.end());
     for (const std::uint16_t id : ids) {
-        if (attempted(id)) continue;
+        if (std::find(attempted_.begin(), attempted_.end(), id) != attempted_.end()) continue;
         const HexSquad* squad = match.squad_by_id(seat_, id);
         if (squad == nullptr) continue;
-        if (should_hold_capture(match, *squad)) {
-            mark_attempted(id);
+        // 已在争夺区域内且没有敌人：守住，避免踩出占领区。
+        bool holding = false;
+        for (const HexSite& site : match.sites()) {
+            if (site.owner == seat_ || site.capturer != seat_) continue;
+            if (in_site_region(match, site.id, squad->pos) &&
+                match.guards_remaining(site.id) == 0) {
+                holding = true;
+            }
+        }
+        if (holding) {
+            attempted_.push_back(id);
             continue;
         }
         const Axial objective = objective_for(match, *squad);
-        if (move_toward_objective(match, *squad, objective, true)) {
-            // 不标记 attempted：同一回合还有 AP 时下一步继续沿最短路推进。
-            return true;
-        }
-        mark_attempted(id);
+        if (move_toward(match, *squad, objective)) return true;
+        attempted_.push_back(id);
     }
     return false;
+}
+
+bool HexAi::try_discard(HexMatch& match) {
+    if (discarded_) return false;
+    const HexPlayer& self = match.player(seat_);
+    if (self.hand_cards[0].id < 0 || self.hand_cards[1].id < 0 ||
+        self.hand_cards[2].id < 0) {
+        return false;
+    }
+    if (!self.deck.empty()) {
+        // 还有牌可抽时才值得弃牌；否则弃掉只是减手牌。
+    } else {
+        return false;
+    }
+    int all_cost = INT_MAX;
+    int slot = -1;
+    for (int index = 0; index < kHexHandSize; ++index) {
+        const HexCard& card = self.hand_cards[static_cast<std::size_t>(index)];
+        if (!card.valid()) continue;
+        if (card.cost > self.wallet) continue;
+        all_cost = std::min(all_cost, card.cost);
+    }
+    if (all_cost != INT_MAX) return false;  // 至少有一张打得起，不弃
+    (void)slot;
+    if (match.discard(seat_, 2) != PlayResult::Ok) return false;
+    discarded_ = true;
+    return true;
 }
 
 bool HexAi::step(HexMatch& match) {
@@ -432,12 +665,15 @@ bool HexAi::step(HexMatch& match) {
     if (match.active() != seat_) return false;
     begin_turn_if_needed(match);
     if (++steps_this_turn_ > kStepBudget) return false;
-    if (finish_post_attack_move(match)) return true;
-    if (try_evolve(match)) return true;
-    if (try_attack(match)) return true;
+    if (try_play_event(match)) return true;
+    if (try_cast_spell(match)) return true;
+    if (try_play_trap(match)) return true;
     if (try_deploy(match)) return true;
+    if (try_research(match)) return true;
     if (try_build(match)) return true;
-    return try_move(match);
+    if (try_attack(match)) return true;
+    if (try_move(match)) return true;
+    return try_discard(match);
 }
 
 }  // namespace kingdom_fight::rts::hex

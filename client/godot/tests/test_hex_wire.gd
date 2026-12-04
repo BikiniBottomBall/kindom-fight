@@ -21,6 +21,7 @@ func _run() -> void:
 	_check_map()
 	_check_legacy_map()
 	_check_snapshot()
+	_check_expanded_snapshot()
 	_check_action_reply()
 	_check_commands()
 	_check_version_mismatches()
@@ -76,6 +77,19 @@ func _check_map() -> void:
 		"rules.terrain_costs 原样保留")
 	_eq(int(parsed.rules.evolution_territory), 3, "新进化门槛领地 3")
 	_eq(int(parsed.rules.card_costs["41"]), 2, "card_costs 41=2")
+	_eq(int(parsed.rules.tower_cost), 2, "rules.tower_cost 透传")
+	_eq(int(parsed.rules.barracks_cost), 4, "rules.barracks_cost 透传")
+	_eq(int(parsed.rules.core_hp), 45, "rules.core_hp 透传")
+	_eq(int(parsed.rules.production_turns["41"]), 2, "rules.production_turns 透传")
+	var passives := HexWire.parse_map(Fixture.map_bytes({"alliance_passives": [
+		{"color": 0, "name": "蓝方", "passive": "近战生命 +2"},
+		{"color": 1, "name": "红方", "passive": "远程攻击 +1"},
+		{"color": 2, "name": "绿方", "passive": "行动 +1"},
+		{"color": 3, "name": "金方", "passive": "部署 -1"},
+	]}))
+	_ok(bool(passives.ok), "可选 alliance_passives 不破坏 Map 解析")
+	_eq(str(passives.alliance_passives[0].passive), "近战生命 +2",
+		"Map.alliance_passives 原文保留")
 	_eq((parsed.terrain_rotation as Array).size(), 33 * 25, "terrain_rotation 补齐 825 项")
 	_eq(int(parsed.terrain_rotation[18 * 33 + 6 + 3]), 3, "展示带高地旋转 3")
 	_eq(int(parsed.terrain_rotation[0]), 0, "无旋转格默认 0")
@@ -138,6 +152,47 @@ func _check_snapshot() -> void:
 	_eq(int(legacy.snap.sites[8].guards_remaining), 0, "旧协议守军缺省 0")
 
 
+func _check_expanded_snapshot() -> void:
+	var parsed := HexWire.parse_snapshot(Fixture.expanded_snapshot_bytes())
+	_ok(bool(parsed.ok), "构筑快照应解析成功")
+	var snap: Dictionary = parsed.snap
+	_eq((snap.hand_details as Array).size(), 3, "hand_details 与手牌对齐 3 张")
+	var spear: Dictionary = snap.hand_details[0]
+	_eq(str(spear.kind), "unit", "hand_details kind=unit")
+	_eq(int(spear.damage), 4, "hand_details 精确攻击")
+	_eq(int(spear.hp), 17, "hand_details 精确生命")
+	_eq(int(spear.ap), 4, "hand_details 精确 AP")
+	_eq(str(spear.modifier), "近战生命 +2", "hand_details 被动修饰文本")
+	_eq(spear.targets[0], Vector2i(5, 4), "hand_details targets 转 Vector2i")
+	_ok(bool(spear.requires_target), "兵团卡需目标")
+	var event: Dictionary = snap.hand_details[2]
+	_eq(str(event.kind), "event", "事件卡 kind")
+	_ok(not bool(event.requires_target), "无目标事件卡")
+	_eq((snap.barracks_build as Array).size(), 2, "barracks_build 合法格")
+	_ok(bool(snap.can_discard), "can_discard 透传")
+	var defense: Dictionary = snap.towers[0]
+	_eq(int(defense.kind), 0, "塔 kind=0 防御")
+	_eq(int(defense.damage), 2, "塔攻击")
+	_eq(int(defense.production), 500, "塔循环生产卡 id")
+	_eq(str(defense.production_choices[0].name), "基础陷阱", "塔生产选项名称")
+	var evolve_tower: Dictionary = snap.towers[3]
+	_eq(int(evolve_tower.kind), 2, "进化塔 kind=2")
+	_eq(int(evolve_tower.evolution_choices[0].cost), 3, "进化选项费用")
+	var effects: Dictionary = snap.effects
+	_eq((effects.event_cells as Array).size(), 2, "事件格 2 个")
+	_ok(not bool(effects.event_cells[0].used), "未触发事件格")
+	_ok(bool(effects.event_cells[1].used), "已触发事件格")
+	_eq((effects.traps as Array).size(), 1, "只含 viewer 己方陷阱")
+	_eq(int(effects.traps[0].q), 3, "陷阱坐标")
+	_eq(effects.blocked[0], Vector2i(4, 5), "封印格转 Vector2i")
+	_ok(bool(effects.weather), "天气 bool")
+	_ok(str(effects.log[0]).contains("d20=12"), "公开日志原文")
+	# 缺失 hand_details 的旧帧仍回退，不因新字段拒绝。
+	var legacy := HexWire.parse_snapshot(Fixture.snapshot_bytes())
+	_eq((legacy.snap.hand_details as Array).size(), 0, "旧快照 hand_details 为空表")
+	_eq((legacy.snap.effects.event_cells as Array).size(), 0, "旧快照 effects 默认空")
+
+
 func _check_action_reply() -> void:
 	var reply := HexWire.parse_action_reply(
 		Fixture.action_reply(HexWire.C2S_MOVE, 4, "not your turn"))
@@ -158,7 +213,16 @@ func _check_commands() -> void:
 	_eq(HexWire.rematch(), PackedByteArray(), "Rematch 空载荷")
 	_eq_hex(HexWire.move(300, 3, 4), "012c00030004", "Move u16 squad + i16 col,row")
 	_eq_hex(HexWire.attack(65535, -1, 18), "ffffffff0012", "Attack 无符号 u16 + 有符号 i16")
+	_eq_hex(HexWire.structure_build(2, -1, 18), "0102ffff0012",
+		"145 建造 u8 子命令+kind + i16 col,row")
+	_eq_hex(HexWire.structure_production(300, 41), "02012c29",
+		"145 选择生产 u16 建筑 + u8 卡 id")
+	_eq_hex(HexWire.structure_demolish(13), "03000d", "145 拆除 u16 建筑")
+	_eq_hex(HexWire.structure_discard(2), "0402", "145 弃牌 u8 槽位")
+	_eq_hex(HexWire.structure_evolve(13, 1), "05000d01",
+		"145 兵团进化 u16 建筑 + u8 分支")
 	_eq(HexWire.command_name(142), "移动", "命令文案")
+	_eq(HexWire.command_name(145), "建造/生产", "145 命令文案")
 
 
 func _check_version_mismatches() -> void:
@@ -232,6 +296,8 @@ func _check_terrain_rules() -> void:
 	_eq(HexRules.card_cost(parsed, HexRules.CARD_SPEAR), 1, "rules 卡费 40=1")
 	_eq(HexRules.card_cost(parsed, HexRules.CARD_ARCHER), 2, "rules 卡费 41=2")
 	_eq(HexRules.arrow_cost(parsed), 2, "rules 箭塔 2")
+	_eq(HexRules.build_cost(parsed, 0), 2, "防御塔费来自 rules")
+	_eq(HexRules.build_cost(parsed, 5), 4, "兵营费来自 rules")
 	_eq(HexRules.capture_checks(parsed), 2, "rules 占领检查 2")
 	_eq(HexRules.attack_cost(parsed), 1, "rules 攻击 1 AP")
 

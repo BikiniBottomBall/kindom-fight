@@ -27,7 +27,15 @@ const DEFAULT_RULES := {
 	"evolution_earned": 7,
 	"evolution_cost": 7,
 	"arrow_cost": 2,
+	"tower_cost": 2,
+	"barracks_cost": 4,
+	"core_hp": 45,
+	"structure_hp": 12,
+	"defense_damage": 2,
+	"defense_range": 3,
+	"hero_quota": 1,
 	"card_costs": {"40": 1, "41": 2},
+	"production_turns": {"40": 1, "41": 2, "45": 2, "48": 2, "50": 3, "53": 3},
 	"terrain_costs": [1, 0, 2, 1, 0, 0, 1, 2],
 }
 
@@ -41,7 +49,15 @@ const LEGACY_RULES := {
 	"evolution_earned": 7,
 	"evolution_cost": 7,
 	"arrow_cost": 2,
+	"tower_cost": 2,
+	"barracks_cost": 4,
+	"core_hp": 45,
+	"structure_hp": 12,
+	"defense_damage": 2,
+	"defense_range": 3,
+	"hero_quota": 1,
 	"card_costs": {"40": 1, "41": 2},
+	"production_turns": {"40": 1, "41": 2, "45": 2, "48": 2, "50": 3, "53": 3},
 	"terrain_costs": [1, 0, 2, 1, 0, 0, 1, 2],
 }
 
@@ -95,6 +111,33 @@ const NEIGHBORS := [Vector2i(1, 0), Vector2i(1, -1), Vector2i(0, -1),
 const NEUTRAL_COLOR := Color("#c1a1ee")
 const GUARD_COLOR := Color("#d8d2c4")
 const SITE_RADIUS_PX := 0.92
+
+# 四方阵营被动：按既有 alliances 颜色下标（0 蓝 / 1 红 / 2 绿 / 3 金）映射，
+# 与座次无关。客户端只展示服务端已结算后的卡面数值与这段静态说明。
+const PASSIVES := [
+	{"color": 0, "label": "近战生命 +2", "desc": "长矛兵团生命 +2"},
+	{"color": 1, "label": "远程攻击 +1", "desc": "弓手兵团攻击 +1"},
+	{"color": 2, "label": "全军行动 +1", "desc": "普通兵团行动点 +1"},
+	{"color": 3, "label": "部署费用 -1", "desc": "普通兵团部署费 -1（最低 1）"},
+]
+
+# 塔/建筑类型必须与命令 145 的 u8 kind 一致。
+const TOWER_KINDS := [
+	{"id": 0, "name": "防御塔", "cost": 2, "desc": "自动射击并生成陷阱"},
+	{"id": 1, "name": "资源塔", "cost": 2, "desc": "每个己方回合增加收入"},
+	{"id": 2, "name": "进化塔", "cost": 2, "desc": "选择一条兵团永久进化分支"},
+	{"id": 3, "name": "法师塔", "cost": 2, "desc": "产出法术" },
+	{"id": 4, "name": "英雄塔", "cost": 2, "desc": "产出英雄"},
+	{"id": 5, "name": "兵营", "cost": 4, "desc": "生产普通兵团；家园兵营可重建"},
+]
+
+const CARD_KIND_LABELS := {
+	"unit": "兵团",
+	"spell": "法术",
+	"hero": "英雄",
+	"trap": "陷阱",
+	"event": "事件",
+}
 
 
 # ---------------------------------------------------------------- 座次/卡牌
@@ -258,6 +301,116 @@ static func form_name_for(player: Dictionary, species: String) -> String:
 	return "基础"
 
 
+## 兵团快照只带 card+form；按兵种映射回 0..3 分支，避免弓手 form 2 误显示长射。
+static func branch_for_card_form(card_id: int, form: int) -> Dictionary:
+	if form <= 0:
+		return {}
+	var base := 0 if species_for_card(card_id) == "spear" else 2
+	return branch_by_id(base + form - 1)
+
+
+static func unit_name(card_id: int, form: int) -> String:
+	var branch := branch_for_card_form(card_id, form)
+	return str(branch.name) if not branch.is_empty() else basic_name(card_id)
+
+
+## 座位 → 阵营被动。alliances 缺省时按座位颜色，保持旧地图可用。
+static func seat_passive(map_data: Dictionary, seat: int) -> Dictionary:
+	var alliances: Array = map_data.get("alliances", [])
+	var color_id := int(alliances[seat]) if seat >= 0 and seat < alliances.size() else seat
+	return passive_for_color(color_id)
+
+
+static func passive_for_color(color_id: int) -> Dictionary:
+	for passive in PASSIVES:
+		if int(passive.color) == color_id:
+			return passive
+	return {"color": -1, "label": "", "desc": ""}
+
+
+## 服务端 Map.alliance_passives 是权威展示文本；旧地图回退到静态说明。
+static func map_passive_text(map_data: Dictionary, seat: int) -> String:
+	var alliances: Array = map_data.get("alliances", [])
+	var color_id := int(alliances[seat]) if seat >= 0 and seat < alliances.size() else seat
+	for item in map_data.get("alliance_passives", []):
+		if int(item.get("color", -1)) == color_id and str(item.get("passive", "")) != "":
+			return str(item.passive)
+	var passive := passive_for_color(color_id)
+	return "%s（%s）" % [str(passive.label), str(passive.desc)]
+
+
+static func tower_kind(kind: int) -> Dictionary:
+	for item in TOWER_KINDS:
+		if int(item.id) == kind:
+			return item
+	return {"id": kind, "name": "建筑", "cost": 0, "desc": ""}
+
+
+static func tower_kind_name(kind: int) -> String:
+	return str(tower_kind(kind).name)
+
+
+static func tower_cost(kind: int) -> int:
+	return int(tower_kind(kind).cost)
+
+
+## 建造费以服务端 Map.rules 为准；旧地图按塔 2 / 兵营 4 回退。
+static func build_cost(map_data: Dictionary, kind: int) -> int:
+	if kind == 5:
+		return rule_int(map_data, "barracks_cost", 4)
+	return rule_int(map_data, "tower_cost", 2)
+
+
+## 己方核心格：无目标卡直接打在自己核心上（服务端契约）。
+static func core_cell(map_data: Dictionary, owner: int) -> Vector2i:
+	for base in map_data.get("bases", []):
+		if int(base.owner) == owner:
+			return Vector2i(int(base.q), int(base.r))
+	return Vector2i(-1, -1)
+
+
+## 手牌展示信息：hand_details 服务端权威；旧快照回退到本地卡表。
+## 返回字段同时保留 resource_cost/name/id，兼容现有卡面与测试。
+static func hand_card(snap: Dictionary, slot: int, map_data: Dictionary = {}) -> Dictionary:
+	var hand: Array = snap.get("hand", [])
+	if slot < 0 or slot >= hand.size() or int(hand[slot]) < 0:
+		return {}
+	var card_id := int(hand[slot])
+	var details: Array = snap.get("hand_details", [])
+	if slot < details.size() and typeof(details[slot]) == TYPE_DICTIONARY:
+		var detail: Dictionary = details[slot]
+		var kind := str(detail.get("kind", ""))
+		var info := {
+			"id": int(detail.get("id", card_id)),
+			"kind": kind,
+			"kind_label": str(CARD_KIND_LABELS.get(kind, "卡牌")),
+			"costs": [],
+			"ap": int(detail.get("ap", 0)),
+			"resource_cost": int(detail.get("cost", 0)),
+			"species": species_for_card(card_id),
+			"form": int(detail.get("form", 0)),
+			"slot_bound": true,
+			"name": str(detail.get("name", basic_name(card_id))),
+			"desc": str(detail.get("description", "")),
+			"description": str(detail.get("description", "")),
+			"variant": "",
+			"variant_desc": "",
+			"tint": "",
+			"branch": -1,
+			"damage": int(detail.get("damage", 0)),
+			"hp": int(detail.get("hp", 0)),
+			"range": int(detail.get("range", 0)),
+			"shots": int(detail.get("shots", 1)),
+			"modifier": str(detail.get("modifier", "")),
+			"requires_target": bool(detail.get("requires_target", false)),
+			"targets": (detail.get("targets", []) as Array).duplicate(),
+		}
+		return info
+	var info := card_info(card_id, snap, int(snap.get("viewer", 0)), map_data)
+	info["kind_label"] = str(CARD_KIND_LABELS.get("unit", "兵团"))
+	return info
+
+
 static func card_info(card_id: int, snap: Dictionary, owner: int,
 		map_data: Dictionary = {}) -> Dictionary:
 	var player := player_of(snap, owner)
@@ -271,6 +424,7 @@ static func card_info(card_id: int, snap: Dictionary, owner: int,
 	var info := {
 		"id": card_id,
 		"kind": 0,
+		"kind_label": "兵团",
 		"costs": [],
 		"ap": 0,
 		"resource_cost": card_cost(map_data, card_id),
@@ -283,6 +437,8 @@ static func card_info(card_id: int, snap: Dictionary, owner: int,
 		"variant_desc": "",
 		"tint": "",
 		"branch": -1,
+		"requires_target": true,
+		"targets": [],
 	}
 	if not branch.is_empty():
 		info["name"] = str(branch.name)

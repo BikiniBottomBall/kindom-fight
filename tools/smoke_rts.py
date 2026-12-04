@@ -2,8 +2,8 @@
 """Drive a real hex-region match through the framed TCP protocol.
 
 Default smoke: welcome/map/snapshot contract, deployment delay, weighted moves.
-Pass --economy against a --no-ai server to capture two guarded sites, verify
-same-turn capture income, reach the 3-territory evolution gate, and evolve.
+Pass --economy against a --no-ai server to capture a guarded site, verify
+resource tower income, dismantle it, and research an evolution at a new tower.
 """
 
 import argparse
@@ -19,21 +19,22 @@ MAGIC = 0x4B46
 PROTOCOL_VERSION = 1
 SPEAR, ARCHER = 40, 41
 WELCOME, SNAPSHOT, ERROR, MAP, ACK = 101, 106, 108, 111, 144
-DEPLOY, EVOLVE, BUILD, START, END_TURN, MOVE, ATTACK = 105, 116, 123, 132, 141, 142, 143
+DEPLOY, START, END_TURN, MOVE, ATTACK, STRUCTURE = 105, 132, 141, 142, 143, 145
+BUILD, DEMOLISH, EVOLVE = 1, 3, 5
+RESOURCE_TOWER, EVOLUTION_TOWER, BARRACKS = 1, 2, 5
 GUARD_OWNER = -1
 ARCHER_RANGE = 2
-SMALL_INCOME, LARGE_INCOME = 1, 2
 SMALL_GUARDS, LARGE_GUARDS = 1, 2
 EXPECTED_RULES = {
     "attack_cost": 1,
     "capture_checks": 2,
-    "passive_territory": 2,
-    "passive_earned": 3,
-    "evolution_territory": 3,
-    "evolution_earned": 7,
-    "evolution_cost": 7,
-    "arrow_cost": 2,
-    "card_costs": {"40": 1, "41": 2},
+    "evolution_cost": 3,
+    "tower_cost": 2,
+    "barracks_cost": 4,
+    "core_hp": 45,
+    "structure_hp": 12,
+    "defense_damage": 2,
+    "hero_quota": 1,
     "terrain_costs": [1, 0, 2, 1, 0, 0, 1, 2],
 }
 
@@ -151,14 +152,17 @@ def open_match(client):
             "terrain_rotation 越界")
     require(set(board["terrain"]) >= {0, 1, 2, 3, 4, 5, 6, 7},
             "地图必须实铺八类地形")
-    rules = board.get("rules")
-    require(rules == EXPECTED_RULES, f"地图 rules 契约不正确: {rules}")
+    rules = board["rules"]
+    require(all(rules.get(key) == value for key, value in EXPECTED_RULES.items()),
+            f"地图 rules 契约不正确: {rules}")
+    require({card["kind"] for card in board["cards"]} == {"unit", "spell", "hero", "trap", "event"},
+            "卡表应覆盖五种牌")
     require(len(board["bases"]) == 4 and len(board["sites"]) == 9,
             "基地或据点数量不正确")
     sizes = [point["size"] for point in board["sites"]]
     incomes = [point["income"] for point in board["sites"]]
     require(sizes == ["small"] * 4 + ["large"] * 5, f"大小资源点分布不正确: {sizes}")
-    require(incomes == [SMALL_INCOME] * 4 + [LARGE_INCOME] * 5,
+    require(incomes == [1] * 9,
             f"资源点收入契约不正确: {incomes}")
     require(board["alliances"][0] == 2 and sorted(board["alliances"]) == [0, 1, 2, 3],
             "选择的阵营颜色映射不正确")
@@ -174,7 +178,13 @@ def open_match(client):
         and roll["total"] == roll["a"] + roll["b"] for roll in state["rolls"]
     ), "掷骰记录不符合 2D20")
     require(state["hand"] == [SPEAR, ARCHER, SPEAR] and state["deck_count"] == 3,
-            "固定牌组未正确发牌")
+            "初始牌组未正确发牌")
+    spear = state["hand_details"][0]
+    require((spear["damage"], spear["hp"], spear["cost"], spear["ap"]) == (4, 15, 1, 4),
+            "起手长矛的牌面或青林军行动点加成不正确")
+    require(any(tower["kind"] == BARRACKS and tower["owner"] == 0 and tower["ready"]
+                for tower in state["towers"]), "开局缺少已完工的己方兵营")
+    require(len(state["effects"]["event_cells"]) == 4, "地图应有四个公开事件格")
     require(client.player()["resources"] == 2 and client.player()["territory"] == 1,
             "人类开局资源或领地不正确")
     return board
@@ -304,6 +314,22 @@ def clear_and_capture(client, squad_id, site, expected_territory, max_turns=30):
     return point
 
 
+def build_tower(client, kind, site):
+    center = cell(site)
+    positions = [pos for pos in client.state["build"] if hex_distance(center, pos) <= 1]
+    require(bool(positions), "己方据点没有合法塔位")
+    client.action(STRUCTURE, struct.pack(">BBhh", BUILD, kind, *positions[0]))
+    return next(tower for tower in client.state["towers"]
+                if tower["owner"] == 0 and tower["kind"] == kind
+                and hex_distance(center, cell(tower)) <= 1)
+
+
+def frozen_hand_stats(client):
+    fields = ("id", "form", "cost", "hp", "damage", "ap")
+    return [tuple(card[field] for field in fields) if card else None
+            for card in client.state["hand_details"]]
+
+
 def run(client, economy):
     board = open_match(client)
     base = cell(board["bases"][0])
@@ -322,42 +348,47 @@ def run(client, economy):
     client.next_turn()
 
     first = client.squad(spear["id"])
-    require(first["ap"] == 3 and first["ready"], "长矛未在本方下回合获得 3 AP")
+    require(first["ap"] == 4 and first["ready"], "长矛未在本方下回合获得 4 AP")
     require(client.player()["resources"] == 2, "家园收入应为 1")
     archer = deploy(client, client.state["hand"].index(ARCHER), client.state["deploy"][0])
     next_hex = min((move for move in first["moves"] if move[2] == 1),
                    key=lambda move: hex_distance(move[:2], cell(first_site)))
     client.action(MOVE, struct.pack(">Hhh", first["id"], *next_hex[:2]))
-    require(client.squad(first["id"])["ap"] == 2 and client.squad(archer["id"])["ap"] == 0,
+    require(client.squad(first["id"])["ap"] == 3 and client.squad(archer["id"])["ap"] == 0,
             "移动扣减了错误兵团的行动点")
     require(client.player()["resources"] == 0, "行军改变了资源余额")
 
     if economy:
-        # 用弓手安全清守军（射程 2，守军长矛射程 1 不反击），再占两个小点。
-        for slot in range(3):
-            if client.state["hand"][slot] == ARCHER and client.player()["resources"] >= 2:
-                archer = deploy(client, slot, client.state["deploy"][0])
-                break
+        # 用弓手在守军射程外清点，再走进据点占领。
         clear_and_capture(client, archer["id"], first_site, expected_territory=2)
         require(client.player()["earned"] >= 1,
                 "成功夺点当回合就应该结算该点收入")
 
-        second_site = min((site for site in small_sites if site["id"] != first_site["id"]),
-                          key=lambda entry: hex_distance(cell(first_site), cell(entry)))
-        clear_and_capture(client, archer["id"], second_site, expected_territory=3)
+        resources = client.player()["resources"]
+        resource_tower = build_tower(client, RESOURCE_TOWER, first_site)
+        require(not resource_tower["ready"], "资源塔应在下个本方回合完工")
+        require(client.player()["resources"] == resources - board["rules"]["tower_cost"],
+                "建塔费用不正确")
+        before_income = client.player()["resources"]
         client.next_turn()
-        require(client.player()["evolution_unlocked"],
-                "两点 + 累计收入后应满足进化资格")
-        old_resources = client.player()["resources"]
-        old_cards = client.state["hand"]
-        require(old_resources >= 7, "进化需要 7 资源")
-        client.action(EVOLVE, bytes([3]))
+        require(client.player()["resources"] == before_income + 3,
+                "核心、据点和完工资源塔应各收入 1 点")
+        before_refund = client.player()["resources"]
+        client.action(STRUCTURE, struct.pack(">BH", DEMOLISH, resource_tower["id"]))
+        require(client.player()["resources"] == before_refund + 1, "拆塔应返还 1 点资源")
+        evolution = build_tower(client, EVOLUTION_TOWER, first_site)
+        client.next_turn()
+        before_research = client.player()["resources"]
+        old_cards = frozen_hand_stats(client)
+        client.action(STRUCTURE, struct.pack(">BHB", EVOLVE, evolution["id"], 3))
+        require(client.player()["resources"] == before_research - board["rules"]["evolution_cost"],
+                "进化费用不正确")
+        require(client.player()["archer_form"] == 0, "研究应在下个本方回合完成")
+        client.next_turn()
         require(client.player()["archer_form"] == 2, "弓手未进入速射分支")
-        require(client.player()["resources"] == old_resources - 7,
-                "进化费用不是 7")
-        require(client.state["hand"] == old_cards, "进化改变了原始卡牌 ID")
-        print("[smoke] 两小点、当回合收入、3 领地进化门槛与 7 资源费用通过")
-    print("[smoke] 六角地图、开局骰子、固定手牌、轮流行动、延后出兵和独立 AP 通过")
+        require(frozen_hand_stats(client) == old_cards, "进化改变了已有手牌")
+        print("[smoke] 占点、资源塔收入、拆塔返还、进化塔与既有手牌数值通过")
+    print("[smoke] 六角地图、开局骰子、初始牌组、轮流行动、延后出兵和独立 AP 通过")
 
 
 def main():
@@ -366,7 +397,7 @@ def main():
     parser.add_argument("--port", type=int, default=9700)
     parser.add_argument("--seconds", type=float, default=90.0, help="整套检查的超时秒数")
     parser.add_argument("--economy", action="store_true",
-                        help="在 --no-ai 服务端检查两小点占领与进化")
+                        help="在 --no-ai 服务端检查占点、资源塔和进化塔")
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
     try:

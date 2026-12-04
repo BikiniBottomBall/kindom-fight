@@ -22,6 +22,13 @@ const C2S_END_TURN := 141
 const C2S_MOVE := 142
 const C2S_ATTACK := 143
 const S2C_ACTION_REPLY := 144
+# 145：BE 定宽子命令。1=建造 2=选择生产 3=拆除 4=弃牌 5=兵团进化。
+const C2S_STRUCTURE := 145
+const SUB_BUILD := 1
+const SUB_PRODUCTION := 2
+const SUB_DEMOLISH := 3
+const SUB_DISCARD := 4
+const SUB_EVOLVE_TROOP := 5
 
 const MODE_HEX := 3
 const MAP_VERSION := 1
@@ -119,6 +126,15 @@ static func parse_map(payload: PackedByteArray) -> Dictionary:
 	for value in alliances:
 		if int(value) < 0 or int(value) > 3:
 			return {"ok": false, "error": "Map alliance 颜色越界：%s" % str(value)}
+	var alliance_passives := []
+	for item in data.get("alliance_passives", []):
+		if typeof(item) != TYPE_DICTIONARY:
+			continue
+		alliance_passives.append({
+			"color": int(item.get("color", -1)),
+			"name": str(item.get("name", "")),
+			"passive": str(item.get("passive", "")),
+		})
 	var bases: Array = data.get("bases", [])
 	if bases.is_empty():
 		return {"ok": false, "error": "Map 没有 bases"}
@@ -174,6 +190,7 @@ static func parse_map(payload: PackedByteArray) -> Dictionary:
 		"bases": normalized_bases,
 		"sites": normalized_sites,
 		"alliances": alliances,
+		"alliance_passives": alliance_passives,
 		"home_radius": home_radius,
 		"site_radius": site_radius,
 	}
@@ -217,6 +234,8 @@ static func parse_snapshot(payload: PackedByteArray) -> Dictionary:
 			"archer_form": int(player.get("archer_form", 0)),
 			"passive_unlocked": bool(player.get("passive_unlocked", false)),
 			"evolution_unlocked": bool(player.get("evolution_unlocked", false)),
+			"discarded": bool(player.get("discarded", false)),
+			"hero_quota": int(player.get("hero_quota", 0)),
 		})
 	var normalized_units := []
 	for unit in data.get("units", []):
@@ -235,6 +254,7 @@ static func parse_snapshot(payload: PackedByteArray) -> Dictionary:
 			"can_attack": bool(unit.get("can_attack", false)),
 			"range": int(unit.get("range", 0)),
 			"damage": int(unit.get("damage", 0)),
+			"shots": int(unit.get("shots", 1)),
 			"moves": [],
 			"targets": [],
 		}
@@ -254,6 +274,13 @@ static func parse_snapshot(payload: PackedByteArray) -> Dictionary:
 			"max_hp": int(tower.get("max_hp", 0)),
 			"ready": bool(tower.get("ready", false)),
 			"range": int(tower.get("range", 0)),
+			"kind": int(tower.get("kind", 0)),
+			"damage": int(tower.get("damage", 0)),
+			"production": int(tower.get("production", -1)),
+			"training": int(tower.get("training", -1)),
+			"remaining": int(tower.get("remaining", 0)),
+			"production_choices": _choices(tower.get("production_choices", [])),
+			"evolution_choices": _evolution_choices(tower.get("evolution_choices", [])),
 		})
 	var normalized_sites := []
 	for site in data.get("sites", []):
@@ -282,9 +309,12 @@ static func parse_snapshot(payload: PackedByteArray) -> Dictionary:
 		order.append(int(seat))
 	var deploy := _cells(data.get("deploy", []))
 	var build := _cells(data.get("build", []))
+	var barracks_build := _cells(data.get("barracks_build", []))
 	var normalized_hand := []
 	for card in hand:
 		normalized_hand.append(int(card))
+	var hand_details := _hand_details(data.get("hand_details", []), normalized_hand)
+	var effects := _effects(data.get("effects", null))
 	return {
 		"ok": true,
 		"error": "",
@@ -302,12 +332,17 @@ static func parse_snapshot(payload: PackedByteArray) -> Dictionary:
 			"winner": int(data.get("winner", -2)),
 			"players": normalized_players,
 			"hand": normalized_hand,
+			"hand_details": hand_details,
 			"deck_count": int(data.get("deck_count", 0)),
+			"pending_count": int(data.get("pending_count", 0)),
 			"units": normalized_units,
 			"towers": normalized_towers,
 			"sites": normalized_sites,
 			"deploy": deploy,
 			"build": build,
+			"barracks_build": barracks_build,
+			"can_discard": bool(data.get("can_discard", false)),
+			"effects": effects,
 		},
 	}
 
@@ -385,9 +420,45 @@ static func attack(squad_id: int, q: int, r: int) -> PackedByteArray:
 	return out
 
 
+## 145 子命令 1：建造 [u8 kind][i16 col][i16 row]。
+static func structure_build(kind: int, q: int, r: int) -> PackedByteArray:
+	var out := PackedByteArray([SUB_BUILD & 0xFF, kind & 0xFF])
+	_append_i16(out, q)
+	_append_i16(out, r)
+	return out
+
+
+## 145 子命令 2：选择该建筑的循环生产 [u16 building id][u8 card id]。
+static func structure_production(building_id: int, card_id: int) -> PackedByteArray:
+	var out := PackedByteArray([SUB_PRODUCTION & 0xFF])
+	_append_u16(out, building_id)
+	out.append(card_id & 0xFF)
+	return out
+
+
+## 145 子命令 3：拆除 [u16 building id]。
+static func structure_demolish(building_id: int) -> PackedByteArray:
+	var out := PackedByteArray([SUB_DEMOLISH & 0xFF])
+	_append_u16(out, building_id)
+	return out
+
+
+## 145 子命令 4：弃牌 [u8 slot]。
+static func structure_discard(slot: int) -> PackedByteArray:
+	return PackedByteArray([SUB_DISCARD & 0xFF, slot & 0xFF])
+
+
+## 145 子命令 5：开始兵团进化 [u16 building id][u8 branch id]。
+static func structure_evolve(building_id: int, branch_id: int) -> PackedByteArray:
+	var out := PackedByteArray([SUB_EVOLVE_TROOP & 0xFF])
+	_append_u16(out, building_id)
+	out.append(branch_id & 0xFF)
+	return out
+
+
 static func command_name(command: int) -> String:
 	match command:
-		105: return "部署"
+		105: return "打出卡牌"
 		109: return "再来一局"
 		116: return "进化"
 		123: return "建造箭塔"
@@ -395,6 +466,7 @@ static func command_name(command: int) -> String:
 		141: return "结束回合"
 		142: return "移动"
 		143: return "攻击"
+		145: return "建造/生产"
 		_: return "命令 %d" % command
 
 
@@ -428,7 +500,9 @@ static func _parse_rules(raw: Variant) -> Dictionary:
 		return {"ok": false, "error": "必须是对象", "data": data, "has_rules": false}
 	var source: Dictionary = raw
 	for key in ["attack_cost", "capture_checks", "passive_territory", "passive_earned",
-			"evolution_territory", "evolution_earned", "evolution_cost", "arrow_cost"]:
+			"evolution_territory", "evolution_earned", "evolution_cost", "arrow_cost",
+			"tower_cost", "barracks_cost", "core_hp", "structure_hp", "defense_damage",
+			"defense_range", "hero_quota"]:
 		if not source.has(key):
 			continue
 		if not _is_number(source[key]):
@@ -470,6 +544,18 @@ static func _parse_rules(raw: Variant) -> Dictionary:
 					"has_rules": false}
 			normalized.append(int(value))
 		data["terrain_costs"] = normalized
+	if source.has("production_turns"):
+		if typeof(source.production_turns) != TYPE_DICTIONARY:
+			return {"ok": false, "error": "production_turns 必须是对象", "data": data,
+				"has_rules": false}
+		var turns: Dictionary = (data.production_turns as Dictionary).duplicate(true)
+		for card_id in source.production_turns:
+			var value = source.production_turns[card_id]
+			if not _is_number(value) or int(value) < 0:
+				return {"ok": false, "error": "production_turns[%s] 必须是非负整数" % str(card_id),
+					"data": data, "has_rules": false}
+			turns[str(card_id)] = int(value)
+		data["production_turns"] = turns
 	return {"ok": true, "error": "", "data": data, "has_rules": true}
 
 
@@ -478,6 +564,107 @@ static func _cells(values: Array) -> Array:
 	for value in values:
 		var pair: Array = value
 		out.append(Vector2i(int(pair[0]), int(pair[1])))
+	return out
+
+
+## hand_details 与 hand 对齐；缺失/空数组保留空表，客户端回退到旧卡表。
+## 空槽位用 null；非法项也按 null 处理，绝不因展示字段拒绝整帧。
+static func _hand_details(values: Variant, hand: Array) -> Array:
+	if not (values is Array) or (values as Array).is_empty():
+		return []
+	var source: Array = values
+	var out := []
+	for index in hand.size():
+		if index >= source.size() or source[index] == null \
+				or typeof(source[index]) != TYPE_DICTIONARY:
+			out.append(null)
+			continue
+		out.append(_hand_detail(source[index]))
+	return out
+
+
+static func _hand_detail(raw: Dictionary) -> Dictionary:
+	var targets := []
+	var raw_targets = raw.get("targets", [])
+	if raw_targets is Array:
+		for value in raw_targets:
+			if value is Array and (value as Array).size() >= 2:
+				targets.append(Vector2i(int(value[0]), int(value[1])))
+	return {
+		"id": int(raw.get("id", -1)),
+		"name": str(raw.get("name", "")),
+		"kind": str(raw.get("kind", "")),
+		"cost": int(raw.get("cost", 0)),
+		"description": str(raw.get("description", "")),
+		"damage": int(raw.get("damage", 0)),
+		"hp": int(raw.get("hp", 0)),
+		"ap": int(raw.get("ap", 0)),
+		"range": int(raw.get("range", 0)),
+		"shots": int(raw.get("shots", 1)),
+		"form": int(raw.get("form", 0)),
+		"requires_target": bool(raw.get("requires_target", false)),
+		"targets": targets,
+		"modifier": str(raw.get("modifier", "")),
+	}
+
+
+## effects：事件格/己方陷阱/封印格/天气/公开日志。旧快照缺失时给空默认。
+static func _effects(raw: Variant) -> Dictionary:
+	var out := {"event_cells": [], "traps": [], "blocked": [],
+		"weather": false, "log": []}
+	if raw == null or typeof(raw) != TYPE_DICTIONARY:
+		return out
+	var source: Dictionary = raw
+	if source.get("event_cells", []) is Array:
+		for item in source.get("event_cells", []):
+			if typeof(item) != TYPE_DICTIONARY:
+				continue
+			out["event_cells"].append({
+				"q": int(item.get("q", -1)),
+				"r": int(item.get("r", -1)),
+				"used": bool(item.get("used", false)),
+			})
+	if source.get("traps", []) is Array:
+		for item in source.get("traps", []):
+			if typeof(item) != TYPE_DICTIONARY:
+				continue
+			out["traps"].append({
+				"id": int(item.get("id", 0)),
+				"card": int(item.get("card", 0)),
+				"q": int(item.get("q", -1)),
+				"r": int(item.get("r", -1)),
+			})
+	if source.get("blocked", []) is Array:
+		out["blocked"] = _cells(source.get("blocked", []))
+	out["weather"] = bool(source.get("weather", false))
+	if source.get("log", []) is Array:
+		for line in source.get("log", []):
+			out["log"].append(str(line))
+	return out
+
+
+static func _choices(raw: Variant) -> Array:
+	var out := []
+	if not (raw is Array):
+		return out
+	for item in raw:
+		if typeof(item) != TYPE_DICTIONARY:
+			continue
+		out.append({"id": int(item.get("id", 0)),
+			"name": str(item.get("name", ""))})
+	return out
+
+
+static func _evolution_choices(raw: Variant) -> Array:
+	var out := []
+	if not (raw is Array):
+		return out
+	for item in raw:
+		if typeof(item) != TYPE_DICTIONARY:
+			continue
+		out.append({"id": int(item.get("id", 0)),
+			"name": str(item.get("name", "")),
+			"cost": int(item.get("cost", 0))})
 	return out
 
 

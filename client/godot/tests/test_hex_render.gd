@@ -190,6 +190,54 @@ func _run() -> void:
 		"桥与浅滩平均色可区分：%s vs %s (delta=%.3f)" % [
 			str(bridge_avg), str(ford_avg), color_delta])
 
+	# 构筑 HUD：hand_details/事件格/封印/己方陷阱/塔面板/生产与进化按钮。
+	main._on_snapshot(Fixture.expanded_snapshot_bytes())
+	await process_frame
+	main._select_building(13)
+	for i in 4:
+		await process_frame
+	await RenderingServer.frame_post_draw
+	var hud_image: Image = root.get_texture().get_image()
+	var hud_shot := out_dir.path_join("hex-deckbuilding-evidence.png")
+	var hud_error := hud_image.save_png(hud_shot)
+	print("[render] 构筑 HUD 证据截图 %s (err=%d)" % [hud_shot, hud_error])
+	_ok(hud_error == OK, "构筑 HUD 证据截图写入成功")
+	_ok(main.building_panel.visible, "建筑面板可见")
+	_ok(main.evolution_buttons.size() == 2, "进化塔显示两个分支按钮")
+	_ok(str(main.hand_buttons[2].card.kind) == "event", "手牌显示事件卡")
+	_ok(str(main.alliance_label.text).contains("阵营被动"), "HUD 显示阵营被动")
+	var hud_lit := 0
+	for y in range(180, 560, 4):
+		for x in range(1220, 1588, 4):
+			var color := hud_image.get_pixel(x, y)
+			if color.r8 > 40 or color.g8 > 40 or color.b8 > 40:
+				hud_lit += 1
+	_ok(hud_lit > 100, "右侧建筑面板有实际绘制像素：%d" % hud_lit)
+
+	# 事件格 / 封印 / 己方陷阱：关闭面板并对准事件带抓第二张证据。
+	main._cancel_selection()
+	main.board.reset_view()
+	main.board.focus_cell(5, 4)
+	for i in 8:
+		await process_frame
+	await RenderingServer.frame_post_draw
+	var event_image: Image = root.get_texture().get_image()
+	var event_shot := out_dir.path_join("hex-event-markers-evidence.png")
+	var event_error := event_image.save_png(event_shot)
+	print("[render] 事件标记证据截图 %s (err=%d)" % [event_shot, event_error])
+	_ok(event_error == OK, "事件标记证据截图写入成功")
+	var event_screen: Vector2 = main.board.world_to_screen(
+		main.board.hex_center(Vector2i(6, 4)))
+	var blocked_screen: Vector2 = main.board.world_to_screen(
+		main.board.hex_center(Vector2i(4, 5)))
+	_ok(main.board.VIEW_RECT.has_point(event_screen)
+		and main.board.VIEW_RECT.has_point(blocked_screen),
+		"事件/封印格在取景内")
+	_ok(str(main.snapshot.effects.event_cells[0].used) == "false",
+		"事件格未触发状态来自快照")
+	_ok((main.snapshot.effects.traps as Array).size() == 1,
+		"只绘制 viewer 己方陷阱")
+
 	print("\n%d 通过 / %d 失败" % [_passed, _failed])
 	main.free()
 	quit(1 if _failed > 0 else 0)

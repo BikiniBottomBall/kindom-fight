@@ -32,4 +32,24 @@ inline constexpr const char* kProtocolId = "hex-1";
 [[nodiscard]] bool decode_attack(const std::string& payload, std::uint16_t& squad_id, int& col,
                                  int& row);
 
+// ---- C2S 145：固定宽度子命令 ----------------------------------------------
+// 子命令字节后紧跟字段，总长度固定；多一字节 / 少一字节都算坏包。
+//   1 build            u8 kind, i16 col, i16 row
+//   2 choose production u16 building id, u8 card id
+//   3 demolish         u16 building id
+//   4 discard          u8 slot
+//   5 start evolution  u16 building id, u8 branch id
+struct HexCommand {
+    int subcommand = 0;
+    int kind = 0;
+    int col = 0;
+    int row = 0;
+    std::uint16_t building_id = 0;
+    int card = -1;
+    int slot = -1;
+    int branch = 0;
+};
+
+[[nodiscard]] bool decode_hex_command(const std::string& payload, HexCommand& out);
+
 }  // namespace kingdom_fight::rts::hex::wire

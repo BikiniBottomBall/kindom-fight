@@ -19,6 +19,7 @@ var map_data: Dictionary = {}
 var snapshot: Dictionary = {}
 var my_player := 0
 var selected_unit_id := -1
+var selected_building_id := -1
 var hover_hex := Vector2i(-1, -1)
 var font: Font
 
@@ -213,6 +214,7 @@ func _draw() -> void:
 	draw_rect(Rect2(0, 0, 1600, 900), background)
 	draw_texture_rect(_view.get_texture(), VIEW_RECT, false)
 	_draw_overlays()
+	_draw_effects()
 	_draw_labels()
 	if hover_hex.x >= 0:
 		_draw_hover()
@@ -225,13 +227,16 @@ func _draw() -> void:
 func _draw_overlays() -> void:
 	if _overlays.is_empty():
 		return
-	var order := ["deploy", "build", "moves", "targets", "selected"]
+	var order := ["deploy", "barracks", "build", "moves", "targets", "selected",
+		"selected_building"]
 	var colors := {
 		"deploy": Color(0.23, 1.0, 0.54, 0.25),
+		"barracks": Color(0.35, 0.82, 1.0, 0.30),
 		"build": Color(0.42, 1.0, 0.30, 0.28),
 		"moves": Color(0.20, 1.0, 0.48, 0.42),
 		"targets": Color(1.0, 0.24, 0.20, 0.46),
 		"selected": Color(1.0, 0.86, 0.30, 0.58),
+		"selected_building": Color(1.0, 0.78, 0.28, 0.48),
 	}
 	for kind in order:
 		if not _overlays.has(kind):
@@ -280,6 +285,81 @@ func _draw_hover() -> void:
 	if corners.size() > 0:
 		corners.append(corners[0])
 		draw_polyline(corners, Color(0.86, 0.96, 1.0, 0.85), 2.2, true)
+
+
+## 事件格、己方陷阱、被封印格：全部只读快照 effects，不在客户端判规则。
+func _draw_effects() -> void:
+	if snapshot.is_empty():
+		return
+	var effects: Dictionary = snapshot.get("effects", {})
+	for blocked: Vector2i in effects.get("blocked", []):
+		if not HexRules.in_bounds(map_data, blocked.x, blocked.y):
+			continue
+		if not _is_sealed_cell(blocked):
+			continue
+		var surface := cell_surface(blocked)
+		var polygon := PackedVector2Array()
+		for corner in HexRules.hex_corners(blocked.x, blocked.y, HEX_SIZE * 0.72):
+			polygon.append(world_to_screen(corner, surface + 1.2))
+		if polygon.size() < 3:
+			continue
+		draw_colored_polygon(polygon, Color(0.22, 0.06, 0.08, 0.55))
+		var outline := polygon.duplicate()
+		outline.append(outline[0])
+		draw_polyline(outline, Color("#ff7b6b"), 2.0, true)
+		_label(world_to_screen(HexRules.hex_to_world(blocked.x, blocked.y, HEX_SIZE),
+			surface + 20.0), "封印", Color("#ffb0a0"), 10)
+	for event in effects.get("event_cells", []):
+		var cell := Vector2i(int(event.q), int(event.r))
+		if not HexRules.in_bounds(map_data, cell.x, cell.y):
+			continue
+		var used := bool(event.used)
+		var surface := cell_surface(cell)
+		var polygon := PackedVector2Array()
+		for corner in HexRules.hex_corners(cell.x, cell.y, HEX_SIZE * 0.82):
+			polygon.append(world_to_screen(corner, surface + 1.0))
+		if polygon.size() < 3:
+			continue
+		draw_colored_polygon(polygon,
+			Color(0.28, 0.22, 0.08, 0.22) if used else Color(0.95, 0.72, 0.20, 0.20))
+		var outline := polygon.duplicate()
+		outline.append(outline[0])
+		draw_polyline(outline, Color("#8d866f") if used else Color("#ffd479"), 2.2, true)
+		_label(world_to_screen(HexRules.hex_to_world(cell.x, cell.y, HEX_SIZE),
+			surface + 26.0), "已触发" if used else "事件 ?",
+			Color("#9a9484") if used else Color("#ffe2a7"), 10)
+	for trap in effects.get("traps", []):
+		var cell := Vector2i(int(trap.q), int(trap.r))
+		if not HexRules.in_bounds(map_data, cell.x, cell.y):
+			continue
+		var surface := cell_surface(cell)
+		var polygon := PackedVector2Array()
+		for corner in HexRules.hex_corners(cell.x, cell.y, HEX_SIZE * 0.44):
+			polygon.append(world_to_screen(corner, surface + 1.2))
+		if polygon.size() < 3:
+			continue
+		draw_colored_polygon(polygon, Color(0.32, 0.10, 0.36, 0.42))
+		var outline := polygon.duplicate()
+		outline.append(outline[0])
+		draw_polyline(outline, Color("#c792ea"), 1.8, true)
+		_label(world_to_screen(HexRules.hex_to_world(cell.x, cell.y, HEX_SIZE),
+			surface + 18.0), "陷", Color("#d9b3ff"), 11)
+
+
+## effects.blocked 在服务端也包含占位/占用地块；只有空地封印才画“封印”。
+func _is_sealed_cell(cell: Vector2i) -> bool:
+	if not HexRules.terrain_passable(map_data, cell.x, cell.y):
+		return false
+	for unit in snapshot.get("units", []):
+		if int(unit.q) == cell.x and int(unit.r) == cell.y:
+			return false
+	for tower in snapshot.get("towers", []):
+		if int(tower.q) == cell.x and int(tower.r) == cell.y:
+			return false
+	for base in map_data.get("bases", []):
+		if int(base.q) == cell.x and int(base.r) == cell.y:
+			return false
+	return true
 
 
 func _draw_labels() -> void:
@@ -362,12 +442,20 @@ func _draw_labels() -> void:
 		var tower_cell := Vector2i(int(tower.q), int(tower.r))
 		var color := HexRules.seat_color(map_data, int(tower.owner))
 		var hovered := hover_hex == tower_cell
-		if hovered or not bool(tower.ready):
+		var selected := int(tower.id) == selected_building_id
+		if selected or hovered or not bool(tower.ready):
 			var screen := world_to_screen(center, 92.0 + cell_surface(tower_cell))
-			var caption := ("箭塔 就绪 · 射程 %d" % int(tower.range)) \
-				if bool(tower.ready) else "箭塔 施工中"
+			var kind_name := HexRules.tower_kind_name(int(tower.get("kind", 0)))
+			var caption := "%s %s · 攻 %d · 生命 %d/%d" % [
+				kind_name, "就绪" if bool(tower.ready) else "施工中",
+				int(tower.get("damage", 0)), int(tower.hp), int(tower.max_hp)]
 			_label(screen, caption, color.lightened(0.24), 11)
 			_label_bar(screen + Vector2(0, 5), 62, int(tower.hp), int(tower.max_hp), color)
+		if selected:
+			var ring := world_to_screen(center, cell_surface(tower_cell))
+			var radius := _screen_radius(center, HEX_SIZE * 0.92, cell_surface(tower_cell))
+			if radius > 1.0:
+				draw_arc(ring, radius, 0.0, TAU, 36, Color("#ffd479"), 3.2, true)
 	for unit in snapshot.get("units", []):
 		var center := HexRules.hex_to_world(int(unit.q), int(unit.r), HEX_SIZE)
 		var unit_cell := Vector2i(int(unit.q), int(unit.r))
@@ -378,13 +466,14 @@ func _draw_labels() -> void:
 		var id := int(unit.id)
 		var show_name := id == selected_unit_id or hover_hex == unit_cell
 		if show_name:
-			var form := int(unit.form)
-			var unit_name := HexRules.form_name(form) if form > 0 \
-				else HexRules.basic_name(int(unit.card))
-			var name := "中立守军 · %s" % unit_name if neutral else "%s · 移动 %d/%d%s" % [
-				unit_name, int(unit.ap), int(unit.max_ap),
+			var unit_name := HexRules.unit_name(int(unit.card), int(unit.form))
+			var name := "中立守军 · %s · 攻 %d · 血 %d/%d" % [
+				unit_name, int(unit.damage), int(unit.hp), int(unit.max_hp)] \
+				if neutral else "%s · 攻 %d · 射 %d · 血 %d/%d · AP %d/%d%s" % [
+				unit_name, int(unit.damage), int(unit.range), int(unit.hp),
+				int(unit.max_hp), int(unit.ap), int(unit.max_ap),
 				" · 可攻" if bool(unit.can_attack) else ""]
-			_label(screen + Vector2(0, -10), name, color.lightened(0.3), 11)
+			_label(screen + Vector2(0, -10), name, color.lightened(0.3), 10)
 		_label_bar(screen, 46, int(unit.hp), int(unit.max_hp), color)
 	if hover_hex.x >= 0:
 		var hover_terrain := HexRules.terrain_at(map_data, hover_hex.x, hover_hex.y)

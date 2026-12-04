@@ -9,6 +9,10 @@ const UIStyle = preload("res://scripts/ui_style.gd")
 const CARD_SIZE := Vector2(132, 184)
 const KIND_COLORS := [Color("#f0b45a"), Color("#63a8ff"), Color("#8be08b")]
 const KIND_NAMES := ["部队", "战术", "建筑"]
+const KIND_TINTS := {
+	"unit": Color("#f0b45a"), "spell": Color("#63a8ff"), "hero": Color("#c792ea"),
+	"trap": Color("#8be08b"), "event": Color("#ffd479"),
+}
 const COST_COLORS := [Color("#7fd8ff"), Color("#f0b45a"), Color("#8be0c0"), Color("#c792ea")]
 const COST_NAMES := ["人", "物", "能", "科"]
 
@@ -73,8 +77,16 @@ func set_copies(value: int) -> void:
 
 func _draw() -> void:
 	var rect := Rect2(Vector2.ZERO, size)
-	var kind := clampi(int(card.get("kind", 2)), 0, KIND_COLORS.size() - 1)
-	var tint: Color = KIND_COLORS[kind]
+	var kind_value = card.get("kind", 2)
+	var kind_index := 2
+	if typeof(kind_value) == TYPE_INT or typeof(kind_value) == TYPE_FLOAT:
+		kind_index = clampi(int(kind_value), 0, KIND_COLORS.size() - 1)
+	elif typeof(kind_value) == TYPE_STRING:
+		kind_index = 0 if str(kind_value) == "unit" else (1 if str(kind_value) == "event" \
+			else 2)
+	var tint: Color = KIND_COLORS[kind_index]
+	if typeof(kind_value) == TYPE_STRING and KIND_TINTS.has(str(kind_value)):
+		tint = KIND_TINTS[str(kind_value)]
 	draw_style_box(_shadow, Rect2(rect.position + Vector2(3, 5), rect.size))
 	var border := tint.lightened(0.4) if selected or hovered else tint.darkened(0.24)
 	var fill := Color("#263950") if selected else Color("#192635")
@@ -87,17 +99,52 @@ func _draw() -> void:
 	var variant := str(card.get("variant", ""))
 	var branch := int(card.get("branch", -1))
 	var tone := Color(str(card.get("tint", ""))) if str(card.get("tint", "")) != "" else tint
+	var kind_label := str(card.get("kind_label", ""))
+	if kind_label == "":
+		kind_label = KIND_NAMES[kind_index]
 	draw_rect(Rect2(10, 10, 3, 40), tone)
-	draw_string(font, Vector2(19, 24), ("兵团 · 进化" if variant != "" else KIND_NAMES[kind]),
+	draw_string(font, Vector2(19, 24), ("兵团 · 进化" if variant != "" else kind_label),
 		HORIZONTAL_ALIGNMENT_LEFT, -1, 13, tone)
 	var name_text := str(card.get("name", "?"))
-	draw_string(font, Vector2(19, 47), name_text, HORIZONTAL_ALIGNMENT_LEFT, 106, 16, Color("#f1f6fa"))
+	draw_string(font, Vector2(19, 47), name_text, HORIZONTAL_ALIGNMENT_LEFT, 106, 16,
+		Color("#f1f6fa"))
 	draw_line(Vector2(10, 58), Vector2(size.x - 10, 58), Color(tone, 0.45))
-	_draw_symbol(kind, Vector2(size.x * 0.5, 103), tone, branch)
-	var variant_desc := str(card.get("variant_desc", ""))
-	if variant_desc != "":
-		draw_string(font, Vector2(9, 143), variant_desc, HORIZONTAL_ALIGNMENT_CENTER,
-			int(size.x - 18), 11, tone.lightened(0.18))
+	var requires_target := bool(card.get("requires_target", true))
+	if card.has("requires_target"):
+		draw_string(font, Vector2(9, 71), "需目标" if requires_target else "直接使用",
+			HORIZONTAL_ALIGNMENT_LEFT, -1, 9,
+			Color("#ffd479") if requires_target else Color("#8ce3c4"))
+	_draw_symbol(kind_index, Vector2(size.x * 0.5, 101), tone, branch)
+
+	# 服务端 hand_details 的精确攻/生/AP/射；旧卡表没有时自然为空。
+	var stats := []
+	var damage := int(card.get("damage", 0))
+	var hp := int(card.get("hp", 0))
+	var ap := int(card.get("ap", 0))
+	var reach := int(card.get("range", 0))
+	if damage > 0:
+		stats.append("攻 %d" % damage)
+	if hp > 0:
+		stats.append("生 %d" % hp)
+	if ap > 0:
+		stats.append("AP %d" % ap)
+	if reach > 0:
+		stats.append("射 %d" % reach)
+	if not stats.is_empty():
+		draw_string(font, Vector2(9, 142), " · ".join(stats),
+			HORIZONTAL_ALIGNMENT_LEFT, int(size.x - 18), 10, Color("#cfe6ff"))
+
+	var modifier := str(card.get("modifier", ""))
+	if modifier != "":
+		draw_multiline_string(font, Vector2(9, 153), modifier,
+			HORIZONTAL_ALIGNMENT_LEFT, size.x - 18, 8, 1, tone.lightened(0.2))
+
+	var description := str(card.get("description", card.get("desc", "")))
+	if description == "":
+		description = str(card.get("variant_desc", ""))
+	if description != "":
+		draw_multiline_string(font, Vector2(9, 164), description,
+			HORIZONTAL_ALIGNMENT_LEFT, size.x - 18, 8, 2, Color(0.78, 0.86, 0.96, 0.92))
 
 	# 构筑界面：这张带了几张（x1 白、x2 金，选了就看得见）
 	if copies > 0:
@@ -116,27 +163,28 @@ func _draw() -> void:
 		draw_string(font, Vector2(size.x - 36, size.y - 7), "槽%d" % slot_key,
 			HORIZONTAL_ALIGNMENT_LEFT, -1, 11, Color(0.68, 0.78, 0.9, 0.9))
 
-	# Hex 部署卡显示钱包资源费用；旧夹具路径仍保留 AP 徽章。
+	# 资源费用（含 0 费即时事件卡）；旧夹具路径仍保留 AP 徽章。
 	var resource_cost := int(card.get("resource_cost", 0))
-	var ap := int(card.get("ap", 0))
-	if resource_cost > 0:
+	var ap_cost := int(card.get("ap", 0))
+	if resource_cost > 0 or (typeof(kind_value) == TYPE_STRING and card.has("kind")):
 		var badge := StyleBoxFlat.new()
 		badge.bg_color = Color(0.08, 0.13, 0.2, 0.96)
 		badge.border_color = tone
 		badge.set_border_width_all(1)
 		badge.set_corner_radius_all(8)
 		draw_style_box(badge, Rect2(size.x - 54, 8, 46, 24))
-		draw_string(font, Vector2(size.x - 50, 25), "%d 资源" % resource_cost,
+		draw_string(font, Vector2(size.x - 50, 25),
+			"%d 资源" % resource_cost if resource_cost > 0 else "免费",
 			HORIZONTAL_ALIGNMENT_LEFT, -1, 11, Color("#c9f0ff"))
 		return
-	if ap > 0:
+	if ap_cost > 0:
 		var badge := StyleBoxFlat.new()
 		badge.bg_color = Color(0.08, 0.13, 0.2, 0.96)
 		badge.border_color = tone
 		badge.set_border_width_all(1)
 		badge.set_corner_radius_all(8)
 		draw_style_box(badge, Rect2(size.x - 48, 8, 40, 24))
-		draw_string(font, Vector2(size.x - 44, 25), "%d AP" % ap,
+		draw_string(font, Vector2(size.x - 44, 25), "%d AP" % ap_cost,
 			HORIZONTAL_ALIGNMENT_LEFT, -1, 12, Color("#c9f0ff"))
 		return
 

@@ -21,6 +21,7 @@ func _run() -> void:
 	await _check_lobby_and_color()
 	await _check_flow_clicks_and_hud()
 	await _check_server_rules()
+	await _check_expanded_deckbuilding()
 	await _check_legacy_fallback()
 	await _check_version_banners()
 	print("\n%d 通过 / %d 失败" % [_passed, _failed])
@@ -296,7 +297,7 @@ func _check_flow_clicks_and_hud() -> void:
 	await _click_cell(main, Vector2i(5, 3))
 	_eq(main.sent_actions.size(), 0, "0 AP 点绿格不发送移动")
 
-	# 真实点击绿色建造格 → C2S_BuildArrow(col,row)。
+	# 真实点击绿色建造格 → 145 子命令 1（kind 0 防御塔）。
 	main._on_snapshot(Fixture.snapshot_bytes({"revision": 6}))
 	await process_frame
 	main._on_build_pressed()
@@ -305,10 +306,11 @@ func _check_flow_clicks_and_hud() -> void:
 	await _click_cell(main, build_cell)
 	await process_frame
 	var build := _last(main)
-	_eq(int(build.get("cmd", -1)), HexWire.C2S_BUILD_ARROW, "点击绿色建造格产生 BuildArrow")
+	_eq(int(build.get("cmd", -1)), HexWire.C2S_STRUCTURE,
+		"点击绿色建造格产生 145 建造")
 	if build.has("payload"):
-		_eq(build.payload, HexWire.build_arrow(build_cell.x, build_cell.y),
-			"BuildArrow 载荷=odd-r 坐标")
+		_eq(build.payload, HexWire.structure_build(0, build_cell.x, build_cell.y),
+			"145 建造载荷=子命令1+kind0+odd-r 坐标")
 
 	# 非你回合：按钮/HUD 明确禁用，点手牌不产生命令。
 	main._cancel_selection()
@@ -349,8 +351,9 @@ func _check_flow_clicks_and_hud() -> void:
 	var evolve := _last(main)
 	_eq(int(evolve.get("cmd", -1)), HexWire.C2S_EVOLVE, "进化按钮发送 116")
 	_eq_hex(evolve.payload, "02", "进化分支 2 字节")
-	_ok(str(main.cap_label.text).contains("箭塔上限 2"), "领地 2 时显示箭塔上限 2")
-	_ok(str(main.cap_label.text).contains("施工 1"), "显示施工中的箭塔")
+	_ok(str(main.cap_label.text).contains("塔 1"), "显示己方塔数量 1")
+	_ok(str(main.cap_label.text).contains("施工 1"), "显示施工中的塔")
+	_ok(str(main.cap_label.text).contains("每座己方资源点 1"), "塔位按资源点说明")
 
 	# 领地降回 2：服务端 evolution_unlocked=false 时，未进化的分支必须禁用，
 	# 已有形态仍显示，并说明当前缺的领地/资源。
@@ -414,6 +417,8 @@ func _check_server_rules() -> void:
 	custom.evolution_territory = 4
 	custom.evolution_earned = 9
 	custom.evolution_cost = 9
+	custom.tower_cost = 3
+	custom.barracks_cost = 6
 	custom.terrain_costs = [1, 0, 3, 1, 0, 0, 1, 3]
 	var main = await _new_main(true)
 	main._on_welcome(Fixture.welcome_bytes())
@@ -427,8 +432,10 @@ func _check_server_rules() -> void:
 	await process_frame
 	_eq(int(main.hand_buttons[0].card.resource_cost), 3, "HUD 卡费来自 rules 40=3")
 	_eq(int(main.hand_buttons[1].card.resource_cost), 4, "HUD 卡费来自 rules 41=4")
-	_ok(str(main.build_button.text).contains("5 资源"), "建造按钮显示 rules 箭塔 5")
-	_ok(main.build_button.disabled, "资源 2 < 箭塔 5 时禁用建造")
+	_ok(str(main.build_button.text).contains("3资源"), "防御塔费用来自 rules.tower_cost")
+	_ok(main.build_button.disabled, "资源 2 < rules.tower_cost 3 时禁用")
+	_ok(str(main.cap_label.text).contains("每座己方资源点 1"),
+		"塔位说明不依赖旧 arrow_cost rules")
 	_ok(str(main.evolution_label.text).contains("领地 2/4"),
 		"进化资格行使用 rules 领地 4")
 	_ok(str(main.evolution_label.text).contains("累计获得 5/9"),
@@ -446,6 +453,158 @@ func _check_server_rules() -> void:
 	await process_frame
 
 
+func _check_expanded_deckbuilding() -> void:
+	var main = await _new_main(true)
+	main._on_welcome(Fixture.welcome_bytes())
+	main._on_map(Fixture.map_bytes())
+	main._on_snapshot(Fixture.expanded_snapshot_bytes())
+	await process_frame
+	_ok(main._is_expanded(), "hand_details 存在时启用构筑 HUD")
+	var spear: Dictionary = main.hand_buttons[0].card
+	_eq(str(spear.kind), "unit", "手牌 kind=unit")
+	_eq(str(spear.kind_label), "兵团", "手牌中文类别")
+	_eq(int(spear.damage), 4, "卡面精确攻击")
+	_eq(int(spear.hp), 17, "卡面精确生命（含被动）")
+	_eq(int(spear.ap), 4, "卡面精确 AP")
+	_eq(str(spear.modifier), "近战生命 +2", "卡面显示阵营被动修饰")
+	_eq(int(spear.resource_cost), 1, "卡面资源费")
+	_ok(str(spear.description).contains("长矛"), "卡面描述来自服务端")
+	var event_card: Dictionary = main.hand_buttons[2].card
+	_eq(str(event_card.kind), "event", "事件卡类别")
+	_eq(int(event_card.resource_cost), 0, "事件卡免费")
+	_ok(not bool(event_card.requires_target), "事件卡标记为直接使用")
+	_ok(str(main.alliance_label.text).contains("阵营被动"), "HUD 显示阵营被动")
+	_ok(str(main.alliance_label.text).contains("近战生命"), "蓝方被动文案")
+	_ok(not main.branch_buttons[0].visible, "构筑模式隐藏旧分支按钮")
+	_ok(str(main.evolution_label.text).contains("进化塔"), "进化入口指向进化塔")
+	main.sent_actions.clear()
+	main.pending_command = false
+	main._on_branch_pressed(0)
+	_eq(main.sent_actions.size(), 0, "构筑模式不再发送旧 116")
+
+	# 无目标事件卡：点击即按服务端契约打在自己核心格。
+	main.pending_command = false
+	main.sent_actions.clear()
+	main._on_hand_pressed(2)
+	var event_play := _last(main)
+	_eq(int(event_play.get("cmd", -1)), HexWire.C2S_DEPLOY, "事件卡走 105 打出")
+	_eq(event_play.payload, HexWire.deploy(2, 3, 3), "无目标卡落在己方核心")
+
+	# 有目标陷阱：hand_details.targets 驱动绿色格与点击落点。
+	main.pending_command = false
+	main._on_snapshot(Fixture.expanded_snapshot_bytes({"revision": 2}))
+	await process_frame
+	main._on_snapshot(JSON.stringify(Fixture.trap_snapshot({"revision": 3})).to_utf8_buffer())
+	await process_frame
+	main._on_hand_pressed(2)
+	_eq(main.selected_slot, 2, "选中陷阱卡槽")
+	_eq(main._card_targets(2)[0], Vector2i(4, 4), "陷阱目标来自 hand_details")
+	main.pending_command = false
+	main.sent_actions.clear()
+	await _click_cell(main, Vector2i(4, 4))
+	var trap_play := _last(main)
+	_eq(int(trap_play.get("cmd", -1)), HexWire.C2S_DEPLOY, "点击服务端目标格打出陷阱")
+	_eq(trap_play.payload, HexWire.deploy(2, 4, 4), "陷阱载荷=槽+目标格")
+
+	# 建筑：生产选择、兵团进化、拆除都走 145。
+	main.pending_command = false
+	main._on_snapshot(Fixture.expanded_snapshot_bytes({"revision": 4}))
+	await process_frame
+	main._select_building(12)
+	_ok(main.building_panel.visible, "选中兵营显示建筑面板")
+	_ok(str(main.building_title.text).contains("兵营"), "建筑面板标题")
+	_eq(main.production_buttons.size(), 2, "兵营给出两个生产选项")
+	main.pending_command = false
+	main.sent_actions.clear()
+	main.production_buttons[41].pressed.emit()
+	var production := _last(main)
+	_eq(int(production.get("cmd", -1)), HexWire.C2S_STRUCTURE, "生产选择发送 145")
+	_eq(production.payload, HexWire.structure_production(12, 41),
+		"生产载荷=建筑 id+卡 id")
+
+	main.pending_command = false
+	main._select_building(13)
+	_eq(main.evolution_buttons.size(), 2, "进化塔给出两个分支")
+	main.sent_actions.clear()
+	main.evolution_buttons[0].pressed.emit()
+	var evolution := _last(main)
+	_eq(evolution.payload, HexWire.structure_evolve(13, 0),
+		"进化载荷=建筑 id+分支 id")
+	main.pending_command = false
+	main.sent_actions.clear()
+	main.demolish_button.pressed.emit()
+	var demolish := _last(main)
+	_eq(demolish.payload, HexWire.structure_demolish(13), "拆除载荷=建筑 id")
+	_ok(main.selected_building_id == -1, "拆除后清除建筑选择")
+
+	# 五类塔与家园兵营重建都走 145 子命令 1。
+	main.pending_command = false
+	main._on_snapshot(Fixture.expanded_snapshot_bytes({"revision": 5,
+		"build": [[5, 4]], "barracks_build": [[4, 3]]}))
+	await process_frame
+	main._on_build_pressed(4)
+	main.sent_actions.clear()
+	main.pending_command = false
+	await _click_cell(main, Vector2i(5, 4))
+	var tower_build := _last(main)
+	_eq(tower_build.payload, HexWire.structure_build(4, 5, 4),
+		"英雄塔建造 kind=4")
+	main.pending_command = false
+	main._on_build_pressed(5)
+	main.sent_actions.clear()
+	await _click_cell(main, Vector2i(4, 3))
+	var barracks_build := _last(main)
+	_eq(barracks_build.payload, HexWire.structure_build(5, 4, 3),
+		"家园兵营重建 kind=5 用 barracks_build")
+
+	# 弃牌：配额与槽位。
+	main.pending_command = false
+	main._on_snapshot(Fixture.expanded_snapshot_bytes({"revision": 6}))
+	await process_frame
+	main._on_hand_pressed(0)
+	main.sent_actions.clear()
+	main._on_discard_pressed()
+	var discard := _last(main)
+	_eq(discard.payload, HexWire.structure_discard(0), "弃牌载荷=槽位")
+	main.pending_command = false
+	main._on_snapshot(Fixture.expanded_snapshot_bytes({"revision": 7,
+		"can_discard": false}))
+	await process_frame
+	main._on_hand_pressed(0)
+	main.sent_actions.clear()
+	main._on_discard_pressed()
+	_eq(main.sent_actions.size(), 0, "配额用尽不发送弃牌")
+	_ok(str(main.toast_label.text).contains("配额"), "配额用尽给出提示")
+
+	# 事件/陷阱/封印/天气/公开日志与塔攻击、单位精确数值。
+	main.board.hover_hex = Vector2i(6, 4)
+	main._refresh_hover()
+	_ok(str(main.hover_info.text).contains("事件格 · 未触发"), "hover 显示未触发事件")
+	main.board.hover_hex = Vector2i(7, 4)
+	main._refresh_hover()
+	_ok(str(main.hover_info.text).contains("已触发"), "hover 显示已触发事件")
+	main.board.hover_hex = Vector2i(4, 5)
+	main._refresh_hover()
+	_ok(str(main.hover_info.text).contains("封印"), "hover 显示被封印格")
+	_ok(main._blocked_is_seal(Vector2i(4, 5)), "空地封印格判定")
+	_ok(not main._blocked_is_seal(Vector2i(3, 4)), "占位格不误判为封印")
+	main.board.hover_hex = Vector2i(3, 4)
+	main._refresh_hover()
+	_ok(str(main.hover_info.text).contains("己方陷阱"), "hover 只显示己方陷阱")
+	main.board.hover_hex = Vector2i(7, 6)
+	main._refresh_hover()
+	_ok(str(main.hover_info.text).contains("防御塔"), "hover 显示塔类型")
+	_ok(str(main.hover_info.text).contains("攻击 2"), "hover 显示塔攻击")
+	main.board.hover_hex = Vector2i(-1, -1)
+	main._refresh_hover()
+	_ok(str(main.turn_banner.text).contains("天气"), "HUD 显示天气")
+	_ok(str(main.log_label.text).contains("d20=12"), "战报面板显示公开骰子/结果")
+	_ok(str(main.cap_label.text).contains("家园兵营 1"), "家园兵营单独计数")
+
+	main.free()
+	await process_frame
+
+
 func _check_legacy_fallback() -> void:
 	var main = await _new_main(true)
 	main._on_welcome(Fixture.welcome_bytes())
@@ -455,7 +614,7 @@ func _check_legacy_fallback() -> void:
 	_ok(not bool(main.map_data.has_rules), "旧地图保持 has_rules=false")
 	_ok(str(main.evolution_label.text).contains("领地 1/2"),
 		"旧服务器回退进化门槛领地 2，不显示 3")
-	_ok(str(main.build_button.text).contains("2 资源"), "旧地图箭塔回退 2")
+	_ok(str(main.build_button.text).contains("2资源"), "旧地图防御塔仍为 2 资源")
 	main._select_unit(1)
 	_ok(not str(main.unit_stats.text).contains("可继续行军"),
 		"旧服务器不提示攻击后可继续行军")
